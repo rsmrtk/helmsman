@@ -54,7 +54,7 @@ func (m *ModalList) Draw(screen tcell.Screen) {
 	width := 0
 	for i := range m.list.GetItemCount() {
 		main, secondary := m.list.GetItemText(i)
-		width = max(width, len(main)+len(secondary)+2)
+		width = max(width, tview.TaggedStringWidth(main)+tview.TaggedStringWidth(secondary)+2)
 	}
 
 	screenWidth, screenHeight := screen.Size()

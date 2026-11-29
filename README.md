@@ -180,6 +180,7 @@ helmsman --context prod -n web -c pods
 | `Ctrl-T` | next theme |
 | `Ctrl-Z` | problems only |
 | `x` | diagnose the selected pod; the view refreshes itself, `r` restarts the pod (with confirmation, not in `--readonly`) |
+| `v` | filter the pods by status: a small list of the statuses on screen (with counts), pick one, several, or `All`; `Space`/`Enter` toggles, `Esc` closes |
 | `y` `d` `l` | YAML / describe / logs of the selected row |
 | `c` | copy the selected name |
 | `?` | every key for the current view |

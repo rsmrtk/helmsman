@@ -57,6 +57,7 @@ type Table struct {
 	decorateFn     DecorateFunc
 	wide           bool
 	toast          bool
+	statusSel      map[string]bool
 	hasMetrics     bool
 	ctx            context.Context
 	mx             sync.RWMutex
@@ -349,6 +350,7 @@ func (t *Table) StylesChanged(s *config.Styles) {
 // ResetToast resets toast flag.
 func (t *Table) ResetToast() {
 	t.toast = false
+	t.statusSel = nil
 	t.Refresh()
 }
 
@@ -680,10 +682,23 @@ func (t *Table) refreshHeaders(data *model1.TableData) {
 }
 
 func (t *Table) filtered(data *model1.TableData) *model1.TableData {
-	return data.Filter(model1.FilterOpts{
+	return t.filteredBy(data, true)
+}
+
+func (t *Table) filteredBy(data *model1.TableData, byStatus bool) *model1.TableData {
+	opts := model1.FilterOpts{
 		Toast:  t.toast,
 		Filter: t.cmdBuff.GetText(),
-	})
+	}
+	if byStatus && len(t.statusSel) > 0 && t.gvr == client.PodGVR {
+		sel := t.statusSel
+		opts.Keep = func(h model1.Header, re model1.RowEvent) bool {
+			name, _ := t.statusOf(h, &re)
+			return sel[name]
+		}
+	}
+
+	return data.Filter(opts)
 }
 
 // CmdBuff returns the associated command buffer.
@@ -750,6 +765,14 @@ func (t *Table) styleTitle() string {
 	if t.toast {
 		title += " [::b]problems only[::-] "
 	}
+	if len(t.statusSel) > 0 {
+		names := make([]string, 0, len(t.statusSel))
+		for k := range t.statusSel {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		title += " [::b]status: " + tview.Escape(strings.Join(names, ", ")) + "[::-] "
+	}
 
 	buff := t.cmdBuff.GetText()
 	if internal.IsLabelSelector(buff) {
@@ -783,53 +806,101 @@ func ROIndicator(ro, noIC bool) string {
 // maxSummary is how many distinct statuses the title lists.
 const maxSummary = 5
 
-// statusSummary lists the pods per status in the status colours, most common
-// first: " Running 14  CrashLoopBackOff 2 ". It is empty for other resources.
-func (t *Table) statusSummary() string {
-	if t.gvr != client.PodGVR || t.colorerFn == nil {
-		return ""
-	}
-	data := t.filtered(t.GetModel().Peek())
-	h := data.Header()
+// StatusEntry is one pod status with how many pods wear it and its colour.
+type StatusEntry struct {
+	Name  string
+	Count int
+	Color tcell.Color
+}
+
+// statusOf returns the status label of a pod row and its colour. A running pod
+// whose containers are not ready wears a different colour, so it gets its own label.
+func (t *Table) statusOf(h model1.Header, re *model1.RowEvent) (string, tcell.Color) {
 	idx, ok := h.IndexOf("STATUS", true)
-	if !ok {
-		return ""
+	if !ok || idx >= len(re.Row.Fields) {
+		return "", tcell.ColorDefault
+	}
+	name, color := re.Row.Fields[idx], t.colorerFn(t.GetModel().GetNamespace(), h, re)
+	if nr, ok := model1.StatusColor("NoReady"); ok && color == nr && name == "Running" {
+		name = "Running (not ready)"
 	}
 
-	type entry struct {
-		name  string
-		n     int
-		color tcell.Color
+	return name, color
+}
+
+// StatusEntries lists the pods per status, most common first, ignoring the
+// status filter so that every status can be picked again. It is nil for
+// other resources.
+func (t *Table) StatusEntries() []StatusEntry {
+	return t.statusEntries(false)
+}
+
+func (t *Table) statusEntries(byStatus bool) []StatusEntry {
+	if t.gvr != client.PodGVR || t.colorerFn == nil {
+		return nil
 	}
+	data := t.filteredBy(t.GetModel().Peek(), byStatus)
+	h := data.Header()
+
 	var (
-		ns      = t.GetModel().GetNamespace()
-		entries []*entry
-		byName  = make(map[string]*entry)
+		entries []*StatusEntry
+		byName  = make(map[string]*StatusEntry)
 	)
 	data.RowsRange(func(_ int, re model1.RowEvent) bool {
-		if idx >= len(re.Row.Fields) {
+		name, color := t.statusOf(h, &re)
+		if name == "" {
 			return true
-		}
-		name, color := re.Row.Fields[idx], t.colorerFn(ns, h, &re)
-		// the same status can wear two colours (Running vs Running but not ready)
-		if nr, ok := model1.StatusColor("NoReady"); ok && color == nr && name == "Running" {
-			name = "Running (not ready)"
 		}
 		key := fmt.Sprintf("%s/%v", name, color)
 		e, ok := byName[key]
 		if !ok {
-			e = &entry{name: name, color: color}
+			e = &StatusEntry{Name: name, Color: color}
 			byName[key] = e
 			entries = append(entries, e)
 		}
-		e.n++
+		e.Count++
 
 		return true
 	})
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Count > entries[j].Count })
+
+	out := make([]StatusEntry, len(entries))
+	for i, e := range entries {
+		out[i] = *e
+	}
+
+	return out
+}
+
+// StatusFilter returns the statuses the table is narrowed to, nil for all.
+func (t *Table) StatusFilter() map[string]bool {
+	if len(t.statusSel) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(t.statusSel))
+	for k, v := range t.statusSel {
+		out[k] = v
+	}
+
+	return out
+}
+
+// SetStatusFilter narrows the table to the given statuses, nil or empty shows all.
+func (t *Table) SetStatusFilter(sel map[string]bool) {
+	if len(sel) == 0 {
+		sel = nil
+	}
+	t.statusSel = sel
+	t.Refresh()
+}
+
+// statusSummary lists the pods per status in the status colours, most common
+// first: " Running 14  CrashLoopBackOff 2 ". It is empty for other resources.
+func (t *Table) statusSummary() string {
+	entries := t.statusEntries(true)
 	if len(entries) == 0 {
 		return ""
 	}
-	sort.SliceStable(entries, func(i, j int) bool { return entries[i].n > entries[j].n })
 
 	var sb strings.Builder
 	sb.WriteString(" ")
@@ -838,7 +909,7 @@ func (t *Table) statusSummary() string {
 			fmt.Fprintf(&sb, "[::d]+%d more[::-]", len(entries)-maxSummary)
 			break
 		}
-		fmt.Fprintf(&sb, "[#%06x::b]●[#%06x::] %s %d  ", e.color.TrueColor().Hex(), e.color.TrueColor().Hex(), tview.Escape(e.name), e.n)
+		fmt.Fprintf(&sb, "[#%06x::b]●[#%06x::] %s %d  ", e.Color.TrueColor().Hex(), e.Color.TrueColor().Hex(), tview.Escape(e.Name), e.Count)
 	}
 
 	return sb.String()

@@ -131,7 +131,26 @@ func (p *Pod) bindKeys(aa *ui.KeyActions) {
 	aa.Bulk(ui.KeyMap{
 		ui.KeyO: ui.NewKeyAction("Show Node", p.showNode, true),
 		ui.KeyX: ui.NewKeyAction("Diagnose", p.diagnoseCmd, true),
+		ui.KeyV: ui.NewKeyAction("Filter Status", p.statusFilterCmd, true),
 	})
+}
+
+// statusFilterCmd opens a small list of the pod statuses on screen to narrow the table to.
+func (p *Pod) statusFilterCmd(evt *tcell.EventKey) *tcell.EventKey {
+	t := p.GetTable()
+	entries := t.StatusEntries()
+	if len(entries) == 0 {
+		p.App().Flash().Info("No pod statuses to filter yet")
+		return nil
+	}
+	opts := make([]dialog.StatusOption, len(entries))
+	for i, e := range entries {
+		opts[i] = dialog.StatusOption{Name: e.Name, Count: e.Count, Color: e.Color}
+	}
+	d := p.App().Styles.Dialog()
+	dialog.ShowStatusFilter(&d, p.App().Content.Pages, opts, t.StatusFilter(), t.SetStatusFilter)
+
+	return nil
 }
 
 func (p *Pod) logOptions(prev bool) (*dao.LogOptions, error) {

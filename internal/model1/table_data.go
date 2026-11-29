@@ -42,6 +42,8 @@ type FilterOpts struct {
 	Toast  bool
 	Filter string
 	Invert bool
+	// Keep, when set, drops every row it returns false for.
+	Keep func(Header, RowEvent) bool
 }
 
 // TableData tracks a K8s resource for tabular display.
@@ -146,6 +148,9 @@ func (t *TableData) Filter(f FilterOpts) *TableData {
 	if f.Toast {
 		td.rowEvents = t.filterToast()
 	}
+	if f.Keep != nil {
+		td.rowEvents = td.filterKeep(f.Keep)
+	}
 	if f.Filter == "" || internal.IsLabelSelector(f.Filter) {
 		return td
 	}
@@ -214,6 +219,18 @@ func (t *TableData) fuzzyFilter(q string) *RowEvents {
 			rr.Add(re)
 		}
 	}
+
+	return rr
+}
+
+func (t *TableData) filterKeep(keep func(Header, RowEvent) bool) *RowEvents {
+	rr := NewRowEvents(t.RowCount())
+	t.rowEvents.Range(func(_ int, re RowEvent) bool {
+		if keep(t.header, re) {
+			rr.Add(re)
+		}
+		return true
+	})
 
 	return rr
 }

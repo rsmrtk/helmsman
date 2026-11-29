@@ -441,3 +441,21 @@ func TestTableDataDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestTableDataFilterKeep(t *testing.T) {
+	td := NewTableData(client.PodGVR)
+	td.header = Header{HeaderColumn{Name: "NAME"}, HeaderColumn{Name: "STATUS"}}
+	td.rowEvents = NewRowEvents(3)
+	for _, r := range [][]string{{"a", "Running"}, {"b", "Pending"}, {"c", "Running"}} {
+		td.rowEvents.Add(RowEvent{Row: Row{ID: r[0], Fields: r}})
+	}
+
+	keep := func(h Header, re RowEvent) bool {
+		idx, _ := h.IndexOf("STATUS", true)
+		return re.Row.Fields[idx] == "Pending"
+	}
+	out := td.Filter(FilterOpts{Keep: keep})
+	assert.Equal(t, 1, out.RowCount())
+	assert.Equal(t, 3, td.RowCount())
+	assert.Equal(t, 3, td.Filter(FilterOpts{}).RowCount())
+}
