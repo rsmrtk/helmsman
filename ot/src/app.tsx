@@ -667,6 +667,10 @@ export function App() {
         setPrompt(undefined)
         // Enter runs exactly what is in the prompt; Tab is what completes it.
         if (p.kind === ":") return runCommand(p.value)
+        if (/^themes?$/.test(p.value.trim())) {
+          patchView({ filter: "" })
+          return setPicker("themes")
+        }
         const v = view()
         if (v.type === "table" || v.type === "containers" || v.type === "text") patchView({ filter: p.value })
         setSelected(0)
@@ -819,6 +823,9 @@ export function App() {
       mem: load()?.mem,
       numbers: favorites(),
       app: VERSION,
+      canGoBack: store.stack.length > 1,
+      onBack: () => back(),
+      onTheme: () => setPicker("themes"),
     })
   }
 
@@ -905,6 +912,17 @@ export function App() {
       widths[widest]!--
       total--
     }
+    // Spare room is shared out so the table fills the screen instead of hugging the left edge.
+    const visible = widths.filter((w) => w > 0).length
+    if (visible && total < budget) {
+      const extra = budget - total
+      const each = Math.floor(extra / visible)
+      let rest = extra - each * visible
+      widths.forEach((w, i) => {
+        if (w === 0) return
+        widths[i] = w + each + (rest-- > 0 ? 1 : 0)
+      })
+    }
     return widths
   })
 
@@ -945,8 +963,8 @@ export function App() {
     const widths = layout()!
     const active = index === selected()
     // The cursor is a raised band with a bar in front, not a solid block: the row keeps its status colour.
-    const color = active ? K9S.white : rowColor(t, row)
-    const bg = active ? K9S.raised : K9S.panel
+    const color = active ? K9S.black : rowColor(t, row)
+    const bg = active ? K9S.sky : K9S.panel
     const used = widths.reduce((a, b) => a + b, 0)
     return (
       <text
@@ -958,7 +976,7 @@ export function App() {
           enter()
         }}
       >
-        <span style={{ fg: K9S.sky, bold: true }}>{active ? "▌" : " "}</span>
+        <span> </span>
         <span style={{ fg: color, bg, bold: active }}>
           {" " + t.columns.map((column, c) => (widths[c] === 0 ? "" : isRightAligned(column) ? pad(row.cells[c] ?? "", widths[c]! - 1, true) + " " : pad(row.cells[c] ?? "", widths[c]!))).join("").slice(0, Math.max(0, inner() - 1)) + " ".repeat(Math.max(0, inner() - 1 - used))}
         </span>
@@ -973,9 +991,9 @@ export function App() {
     const active = index === selected()
     const count = Number(row.cells[2])
     // Empty kinds are grey, kinds that have objects are k9s blue.
-    const color = active ? K9S.white : count > 0 ? K9S.sky : K9S.slate
+    const color = active ? K9S.black : count > 0 ? K9S.sky : K9S.slate
     const text = " " + pad(row.cells[0]!, 28) + pad(row.cells[1]!, 10) + pad(String(count), 8, true)
-    return sideLine(<span style={{ fg: color, bg: active ? K9S.raised : undefined, bold: active }}>{pad(text, inner())}</span>)
+    return sideLine(<span style={{ fg: color, bg: active ? K9S.sky : undefined, bold: active }}>{pad(text, inner())}</span>)
   }
 
   const pickerHeader = (): JSX.Element =>
@@ -1121,9 +1139,9 @@ export function App() {
         title="Themes"
         placeholder="Search a theme"
         items={THEME_NAMES.map((name) => ({ title: name, value: name, current: name === before }))}
-        onMove={(item) => void setTheme(item.value)}
+        onMove={(item) => void setTheme(item.value, false)}
         onClose={() => {
-          setTheme(before)
+          setTheme(before, false)
           setPicker(undefined)
         }}
         onSelect={(item) => {

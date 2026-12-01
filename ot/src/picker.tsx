@@ -134,7 +134,11 @@ export function Picker<T>(props: {
               </box>
             }
           >
-            <scrollbox paddingLeft={1} paddingRight={1} scrollbarOptions={{ visible: false }} height={Math.min(height(), filtered().length + groups().filter(([c]) => c).length * 2 - (groups()[0]?.[0] ? 1 : 0))} ref={(r: ScrollBoxRenderable) => (scroll = r)}>
+            <scrollbox paddingLeft={1} paddingRight={1} scrollbarOptions={{ visible: false }} height={Math.min(height(), filtered().length + groups().filter(([c]) => c).length * 2 - (groups()[0]?.[0] ? 1 : 0))} ref={(r: ScrollBoxRenderable) => {
+                scroll = r
+                // start with the current choice in view, not the top of a long list
+                setTimeout(() => !r.isDestroyed && index() > 0 && move(index()), 1)
+              }}>
               <For each={groups()}>
                 {([category, options], groupIndex) => (
                   <>

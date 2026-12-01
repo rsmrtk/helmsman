@@ -183,9 +183,10 @@ const resolved = (n: string) => {
 }
 
 export const themeName = name
-export function setTheme(next: string): boolean {
+export function setTheme(next: string, persist = true): boolean {
   if (!THEME_JSON[next]) return false
   setName(next)
+  if (!persist) return true
   try {
     mkdirSync(path.dirname(file), { recursive: true })
     writeFileSync(file, next)

@@ -52,34 +52,57 @@ export function headerLine(input: {
   mem?: string
   numbers: string[]
   app: string
+  canGoBack: boolean
+  onBack: () => void
+  onTheme: () => void
 }): JSX.Element {
-  const pad2 = "  "
-  if (input.index === 0 || input.index === 4) return <text wrapMode="none"> </text>
-  if (input.index === 1)
+  const centred = (text: string) => " ".repeat(Math.max(0, Math.floor((input.width - text.length) / 2)))
+  // Row 0: a back arrow at the left and a theme button at the right, both clickable.
+  if (input.index === 0)
+    return (
+      <box flexDirection="row" justifyContent="space-between" width={input.width} paddingLeft={1} paddingRight={1}>
+        <text wrapMode="none" fg={input.canGoBack ? K9S.white : K9S.slate} onMouseUp={() => input.canGoBack && input.onBack()}>
+          {" ‹ back "}
+        </text>
+        <text wrapMode="none" fg={K9S.slate} onMouseUp={() => input.onTheme()}>
+          {" ◐ theme "}
+        </text>
+      </box>
+    )
+  if (input.index === 4) return <text wrapMode="none"> </text>
+
+  if (input.index === 1) {
+    const k8s = input.version ? "k8s " + input.version.replace(/-eks.*$/, "") : ""
+    const mode = input.readOnly ? "read-only" : "read-write"
+    const plain = ` helmsman   ${input.context}  ${mode}   ${k8s}   v${input.app}`
     return (
       <text wrapMode="none">
-        <span>{pad2}</span>
-        <span style={{ fg: K9S.black, bg: K9S.orange, bold: true }}>{" hm "}</span>
+        <span>{centred(plain)}</span>
+        <span style={{ fg: K9S.black, bg: K9S.orange, bold: true }}>{" helmsman "}</span>
         <span style={{ fg: K9S.white, bold: true }}>{"  " + input.context}</span>
-        <span style={{ fg: input.readOnly ? K9S.darkOrange : K9S.navajo }}>{input.readOnly ? "  read-only" : "  read-write"}</span>
-        <span style={{ fg: K9S.slate }}>{input.version ? "   k8s " + input.version.replace(/-eks.*$/, "") : ""}</span>
-        <span style={{ fg: K9S.slate }}>{"   hm " + input.app}</span>
+        <span style={{ fg: input.readOnly ? K9S.darkOrange : K9S.navajo }}>{"  " + mode}</span>
+        <span style={{ fg: K9S.slate }}>{"   " + k8s + "   v" + input.app}</span>
       </text>
     )
-  if (input.index === 2)
+  }
+  if (input.index === 2) {
+    const plain = "CPU  " + "x".repeat(14) + "  100%     MEM  " + "x".repeat(14) + "  100%"
     return (
       <text wrapMode="none">
-        <span>{pad2}</span>
+        <span>{centred(plain)}</span>
         <span style={{ fg: K9S.slate }}>{"CPU  "}</span>
         {bar(input.cpu)}
         <span style={{ fg: K9S.slate }}>{"     MEM  "}</span>
         {bar(input.mem)}
       </text>
     )
+  }
+  const shown = input.numbers.slice(0, 9)
+  const plain = shown.map((name, key) => `${key} ${name}   `).join("")
   return (
     <text wrapMode="none">
-      <span>{pad2}</span>
-      {input.numbers.slice(0, 9).map((name, key) => (
+      <span>{centred(plain)}</span>
+      {shown.map((name, key) => (
         <>
           <span style={{ fg: K9S.fuchsia, bold: true }}>{String(key)}</span>
           <span style={{ fg: K9S.white }}>{" " + name}</span>
