@@ -1,6 +1,5 @@
 import type { JSX } from "solid-js"
 import type { ColorInput } from "@opentui/core"
-import { hm } from "./logo"
 import { K9S } from "./model"
 
 // The drawing half of the k9s-style browsers : the header with
@@ -8,20 +7,11 @@ import { K9S } from "./model"
 // line. Pure functions of their arguments — each browser keeps its own state
 // and calls these from inside its JSX so they stay reactive.
 
-export const HEADER_ROWS = 7
-export const MENU_ROWS = 6
+export const HEADER_ROWS = 5
 
 export type Hotkey = { key: string; desc: string }
 export type Flash = { text: string; error?: boolean }
 export type Prompt = { kind: ":" | "/"; value: string }
-
-// The header logo is the HM art; the shadow strokes
-// are drawn a shade darker than the solid blocks.
-const LOGO = hm
-
-function logoRuns(line: string): JSX.Element[] {
-  return (line.match(/█+|[^█]+/g) ?? []).map((run) => <span style={{ fg: run.includes("█") ? K9S.orange : K9S.logoShadow, bold: true }}>{run}</span>)
-}
 
 export function clip(text: string, width: number): string {
   if (width <= 0) return ""
@@ -33,33 +23,69 @@ export function pad(text: string, width: number, right = false): string {
   return right ? cut.padStart(width) : cut.padEnd(width)
 }
 
-// One of the seven header lines: info labels on the left, namespace-style
-// number keys, the hotkey menu in columns of six, the logo when there is room.
-// One of the seven header lines: what you are connected to on the left, the namespace number keys beside it, the logo
-// when there is room. No command list here: Enter on a row opens an actions menu, `?` lists every key.
+// The header is four lines instead of a block of labels: a title line (who you are connected to), a load line with
+// two bars, a line of namespace shortcuts, and a blank line to breathe. Colour carries the state: the bars go from the
+// theme's success to warning to error as the cluster fills up. Commands are not listed here: Enter opens a row's
+// actions, `?` lists every key.
+const pct = (value: string | undefined) => (value && /^\d+%$/.test(value) ? parseInt(value) : undefined)
+const level = (n: number | undefined) => (n === undefined ? K9S.slate : n >= 85 ? K9S.orangeRed : n >= 60 ? K9S.darkOrange : K9S.navajo)
+
+function bar(value: string | undefined, width = 14): JSX.Element {
+  const n = pct(value)
+  const filled = n === undefined ? 0 : Math.max(n > 0 ? 1 : 0, Math.round((n / 100) * width))
+  return (
+    <>
+      <span style={{ fg: level(n) }}>{"█".repeat(filled)}</span>
+      <span style={{ fg: K9S.slate }}>{"░".repeat(width - filled)}</span>
+      <span style={{ fg: K9S.white, bold: true }}>{" " + (value ?? "-").padStart(4)}</span>
+    </>
+  )
+}
+
 export function headerLine(input: {
   index: number
   width: number
-  labels: [string, string][]
+  context: string
+  readOnly: boolean
+  version: string
+  cpu?: string
+  mem?: string
   numbers: string[]
-  numberWidth?: number
-  menu?: Hotkey[]
+  app: string
 }): JSX.Element {
-  const left = input.labels[input.index]
-  const leftWidth = 42
-  const numberWidth = input.numberWidth ?? 14
-  const number = input.numbers.map((name, key) => ({ name, key })).slice(0, MENU_ROWS)[input.index]
-  const logoWidth = LOGO[0]!.length
-  const showLogo = input.width >= leftWidth + 5 + numberWidth + logoWidth + 4
-  const fill = input.width - leftWidth - 5 - numberWidth - (showLogo ? logoWidth + 1 : 0)
+  const pad2 = "  "
+  if (input.index === 0 || input.index === 4) return <text wrapMode="none"> </text>
+  if (input.index === 1)
+    return (
+      <text wrapMode="none">
+        <span>{pad2}</span>
+        <span style={{ fg: K9S.black, bg: K9S.orange, bold: true }}>{" hm "}</span>
+        <span style={{ fg: K9S.white, bold: true }}>{"  " + input.context}</span>
+        <span style={{ fg: input.readOnly ? K9S.darkOrange : K9S.navajo }}>{input.readOnly ? "  read-only" : "  read-write"}</span>
+        <span style={{ fg: K9S.slate }}>{input.version ? "   k8s " + input.version.replace(/-eks.*$/, "") : ""}</span>
+        <span style={{ fg: K9S.slate }}>{"   hm " + input.app}</span>
+      </text>
+    )
+  if (input.index === 2)
+    return (
+      <text wrapMode="none">
+        <span>{pad2}</span>
+        <span style={{ fg: K9S.slate }}>{"CPU  "}</span>
+        {bar(input.cpu)}
+        <span style={{ fg: K9S.slate }}>{"     MEM  "}</span>
+        {bar(input.mem)}
+      </text>
+    )
   return (
     <text wrapMode="none">
-      <span style={{ fg: K9S.slate }}>{pad(left?.[0] ?? "", 10)}</span>
-      <span style={{ fg: K9S.white, bold: true }}>{pad(left?.[1] ?? "", leftWidth - 10)}</span>
-      <span style={{ fg: K9S.fuchsia, bold: true }}>{pad(number ? `<${number.key}>` : "", 5)}</span>
-      <span style={{ fg: K9S.white }}>{pad(number ? number.name : "", numberWidth)}</span>
-      <span>{" ".repeat(Math.max(0, fill))}</span>
-      {showLogo ? logoRuns(LOGO[input.index] ?? "") : ""}
+      <span>{pad2}</span>
+      {input.numbers.slice(0, 9).map((name, key) => (
+        <>
+          <span style={{ fg: K9S.fuchsia, bold: true }}>{String(key)}</span>
+          <span style={{ fg: K9S.white }}>{" " + name}</span>
+          <span style={{ fg: K9S.slate }}>{"   "}</span>
+        </>
+      ))}
     </text>
   )
 }

@@ -243,7 +243,7 @@ export function App() {
             .sort((a, b) => a.name.localeCompare(b.name))
             .map((item) => ({
               name: item.name,
-              cells: [item.current ? `${item.name}(*)` : item.name, item.cluster, item.user, item.namespace],
+              cells: [item.current ? `${item.name}(*)` : item.name, shortenValue(item.cluster, 40), shortenValue(item.user, 40), item.namespace],
             })),
         })
         // First visit: put the cursor on the cluster kubectl already uses.
@@ -812,16 +812,13 @@ export function App() {
     return chromeHeaderLine({
       index,
       width: W(),
+      context: shortenValue(i?.context ?? "…"),
+      readOnly: true,
+      version: i?.version ?? "",
+      cpu: load()?.cpu,
+      mem: load()?.mem,
       numbers: favorites(),
-      labels: [
-        ["Context:", `${i?.context ?? "…"} [RO]`],
-        ["Cluster:", shortenValue(i?.cluster ?? "")],
-        ["User:", shortenValue(i?.user ?? "")],
-        ["Version:", VERSION],
-        ["K8s Rev:", i?.version ?? ""],
-        ["CPU:", load()?.cpu ?? ""],
-        ["MEM:", load()?.mem ?? ""],
-      ],
+      app: VERSION,
     })
   }
 
