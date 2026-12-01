@@ -1,0 +1,1204 @@
+import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch, type JSX } from "solid-js"
+import { smoothCursor } from "./smooth-scroll"
+import { createStore } from "solid-js/store"
+import { TextAttributes } from "@opentui/core"
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
+import { execFile } from "node:child_process"
+import { runInteractive } from "./shims"
+import {
+  HEADER_ROWS,
+  bottomBorder as chromeBottomBorder,
+  crumbsLine,
+  flashLine as chromeFlashLine,
+  frameTitle as chromeFrameTitle,
+  frameTitleLength,
+  headerLine as chromeHeaderLine,
+  pad,
+  promptBox as chromePromptBox,
+  sideLine as chromeSideLine,
+  topBorder as chromeTopBorder,
+  type Flash,
+  type Hotkey,
+} from "./chrome"
+import { VERSION, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
+import {
+  CLUSTER_SCOPED,
+  bindK9sTheme,
+  K9S,
+  NAMESPACED_KINDS,
+  defaultSort,
+  filterRows,
+  DROP_ORDER,
+  didYouMean,
+  shortenValue,
+  knownCommands,
+  isRightAligned,
+  resolveKind,
+  rowColor,
+  sortRows,
+  suggest,
+  toTable,
+  yamlSegments,
+  type Row,
+  type Sort,
+  type Table,
+} from "./model"
+
+// A copy of k9s inside box's /k8s: the same header, the same frame, the same
+// command line, filter and hotkeys, drawn in k9s's own colours. Read-only on
+// purpose — box's kube feature never mutates the cluster, so k9s's delete,
+// kill, edit, shell, attach and port-forward are not offered (and not listed).
+
+type View =
+  | { type: "resources"; ns?: string; selKey?: string }
+  | {
+      type: "table"
+      kind: string
+      ns?: string // overrides the global namespace (drill-downs stay in the owner's namespace)
+      node?: string // pods on one node
+      prefix?: string // pods named after an owner
+      owner?: string
+      filter: string
+      sort?: Sort
+      selKey?: string
+    }
+  | { type: "containers"; ns: string; pod: string; selKey?: string; filter: string }
+  | {
+      type: "text"
+      name: string // logs | describe | yaml
+      title: string
+      fetch: () => Promise<string>
+      follow: boolean
+      filter: string
+    }
+  | { type: "help" }
+
+export function App() {
+  bindK9sTheme(useTheme().theme)
+  const dialog = useDialog()
+  const toast = useToast()
+  const renderer = useRenderer()
+  const sdk = useSDK()
+  const clipboard = useClipboard()
+  const dimensions = useTerminalDimensions()
+
+  onMount(() => dialog.setSize("full"))
+
+  const [ns, setNsSignal] = createSignal("all")
+  // Node picked on the way contexts → nodes → namespaces → pods (as in helmsman); narrows the pods step.
+  const [pickedNode, setPickedNode] = createSignal<string>()
+  // kubeconfig context this screen talks to; undefined = kubectl's current one.
+  const [cluster, setCluster] = createSignal<string>()
+  const [favorites, setFavorites] = createSignal<string[]>(["all", "default"])
+  const [store, setStore] = createStore<{ stack: View[] }>({ stack: [{ type: "table", kind: "contexts", filter: "" }] })
+  // Whole-cluster CPU and MEM for the header, summed from the nodes table like helmsman's.
+  const [load, setLoad] = createSignal<{ cpu: string; mem: string }>()
+  const [info, setInfo] = createSignal<{ context: string; cluster: string; user: string; version: string }>()
+  const [table, setTable] = createSignal<Table>()
+  const [text, setText] = createSignal<string>()
+  const [counts, setCounts] = createSignal<{ name: string; alias: string; count: number }[]>([])
+  const [loadError, setLoadError] = createSignal<string>()
+  const [flash, setFlash] = createSignal<Flash | undefined>({ text: "Pick a cluster — Enter opens its pods" })
+  const [prompt, setPrompt] = createSignal<{ kind: ":" | "/"; value: string }>()
+  const [selected, setSelected] = createSignal(0)
+  const [top, setTop] = createSignal(0)
+  const [scroll, setScroll] = createSignal(0)
+  const [wrap, setWrap] = createSignal(false)
+
+  const view = createMemo(() => store.stack.at(-1)!)
+  const tableView = () => {
+    const v = view()
+    return v.type === "table" ? v : undefined
+  }
+  const effNs = () => {
+    const v = view()
+    return (v.type === "table" || v.type === "resources" || v.type === "containers" ? v.ns : undefined) ?? ns()
+  }
+
+  let flashTimer: ReturnType<typeof setTimeout> | undefined
+  // An error is one line in the flash bar so the table stays visible; when there is more to read (kubectl stderr),
+  // Shift-E opens the whole text.
+  let lastError = ""
+  // The `<?> more` pop-up: every command of the page in a searchable list over the table.
+  const [more, setMore] = createSignal<{ query: string; index: number } | undefined>()
+  const say = (message: string, error = false) => {
+    if (flashTimer) clearTimeout(flashTimer)
+    if (error) {
+      lastError = message.trim()
+      const [first = "", ...rest] = lastError.split("\n")
+      const cut = first.length > 110
+      message = (cut ? first.slice(0, 109) + "…" : first) + (cut || rest.some((line) => line.trim()) ? " [Shift-E: details]" : "")
+    }
+    setFlash({ text: message, error })
+    flashTimer = setTimeout(() => setFlash(undefined), error ? 6000 : 3000)
+  }
+  onCleanup(() => flashTimer && clearTimeout(flashTimer))
+
+  const patchView = (patch: Record<string, unknown>) => {
+    const index = store.stack.length - 1
+    setStore("stack", index, patch as any)
+  }
+
+  const push = (next: View) => {
+    setStore("stack", (stack) => [...stack, next])
+    setSelected(0)
+    setTop(0)
+    setScroll(0)
+    setTable(undefined)
+    setText(undefined)
+    setLoadError(undefined)
+  }
+
+  const back = () => {
+    if (store.stack.length <= 1) return dialog.clear()
+    setStore("stack", (stack) => stack.slice(0, -1))
+    setSelected(0)
+    setTop(0)
+    setScroll(0)
+    setTable(undefined)
+    setText(undefined)
+    setLoadError(undefined)
+  }
+
+  const useNamespace = (name: string) => {
+    setNsSignal(name)
+    setFavorites((list) => (list.includes(name) ? list : [...list, name].slice(0, 10)))
+    // Drill-downs carry their own namespace; picking one from the keyboard
+    // means "this namespace now", so drop the override.
+    const v = view()
+    if (v.type === "table" || v.type === "resources") patchView({ ns: undefined })
+    say(name === "all" ? "Viewing all namespaces" : `Viewing namespace ${name}`)
+  }
+
+  // ---------------------------------------------------------------- data
+
+  const withCluster = () => (cluster() ? { context: cluster()! } : {})
+
+  createEffect(
+    on(cluster, () => {
+      setInfo(undefined)
+      void sdk.client.experimental.kube.context(withCluster()).then(
+        (result) => result.data && setInfo(result.data),
+        () => undefined,
+      )
+    }),
+  )
+
+  const refreshLoad = () => {
+    if (view().type === "table" && (view() as any).kind === "contexts") return
+    void sdk.client.experimental.kube.table({ kind: "nodes", ...withCluster() }).then(
+      (result) => {
+        const rows = (result.data?.rows ?? []).filter((row) => row.key !== "all")
+        const total = (index: number) => rows.reduce((sum, row) => sum + (Number(row.cells[index]) || 0), 0)
+        const pct = (used: number, of: number) => (of > 0 ? `${Math.round((used / of) * 100)}%` : "-")
+        setLoad(result.data ? { cpu: pct(total(6), total(7)), mem: pct(total(9), total(10)) } : undefined)
+      },
+      () => setLoad(undefined),
+    )
+  }
+  createEffect(on(cluster, () => { setLoad(undefined); refreshLoad() }))
+
+  const scopeFor = (kind: string, forNs: string | undefined) => {
+    if (CLUSTER_SCOPED.has(kind)) return {}
+    if (!forNs || forNs === "all") return { allNamespaces: "true" as const }
+    return { namespace: forNs }
+  }
+
+  const fetchTable = async (v: View, key: string): Promise<void> => {
+    try {
+      if (v.type === "resources") {
+        const forNs = v.ns ?? ns()
+        const rows = await Promise.all(
+          NAMESPACED_KINDS.map(async (kind) => {
+            const result = await sdk.client.experimental.kube
+              .table({ kind: kind.kind, ...scopeFor(kind.kind, forNs), ...withCluster() })
+              .then((r) => r.data?.rows.length ?? 0, () => 0)
+            return { name: kind.kind, alias: kind.aliases[0]!, count: result }
+          }),
+        )
+        if (key !== loadKey()) return
+        setCounts(rows)
+        setLoadError(undefined)
+        return
+      }
+      if (v.type === "containers") {
+        const list = await sdk.client.experimental.kube.containers({ namespace: v.ns, pod: v.pod, ...withCluster() })
+        if (key !== loadKey()) return
+        if (!list.data) throw new Error(String((list.error as any)?.message ?? "could not list containers"))
+        setTable({
+          columns: ["NAME", "IMAGE"],
+          rows: list.data.map((item) => ({ name: item.name, cells: [item.name, item.image] })),
+        })
+        setLoadError(undefined)
+        return
+      }
+      if (v.type === "table" && v.kind === "contexts") {
+        const list = await sdk.client.experimental.kube.contexts()
+        if (key !== loadKey()) return
+        if (!list.data) throw new Error(String((list.error as any)?.message ?? "could not read kubeconfig"))
+        setTable({
+          // Same page as helmsman: sorted by name, the active context marked `(*)` in the NAME cell.
+          columns: ["NAME", "CLUSTER", "AUTHINFO", "NAMESPACE"],
+          rows: [...list.data]
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((item) => ({
+              name: item.name,
+              cells: [item.current ? `${item.name}(*)` : item.name, item.cluster, item.user, item.namespace],
+            })),
+        })
+        // First visit: put the cursor on the cluster kubectl already uses.
+        const current = list.data.find((item) => item.current)
+        if (current && !v.selKey) patchView({ selKey: `/${current.name}` })
+        setLoadError(undefined)
+        return
+      }
+      if (v.type === "table") {
+        const forNs = v.ns ?? ns()
+        const result = await sdk.client.experimental.kube.table({
+          kind: v.kind,
+          ...(v.node ? { node: v.node } : scopeFor(v.kind, forNs)),
+          ...withCluster(),
+        })
+        if (key !== loadKey()) return
+        if (!result.data) throw new Error(String((result.error as any)?.message ?? "kubectl failed"))
+        let next = toTable(result.data)
+        if (v.prefix) next = { ...next, rows: next.rows.filter((row) => row.name.startsWith(`${v.prefix}-`)) }
+        // An `all` row first, so every namespace's pods are one Enter away.
+        if (v.kind === "namespaces") next = { ...next, rows: [{ name: "all", cells: ["[all]", "", ""] }, ...next.rows] }
+        setTable(next)
+        setLoadError(undefined)
+        return
+      }
+      if (v.type === "text") {
+        const body = await v.fetch().catch((err: unknown) => `(error: ${err instanceof Error ? err.message : String(err)})`)
+        if (key !== loadKey()) return
+        const first = text() === undefined
+        setText(body)
+        if (v.follow && first) setScroll(Number.MAX_SAFE_INTEGER)
+        return
+      }
+    } catch (error) {
+      if (key !== loadKey()) return
+      const message = error instanceof Error ? error.message : String(error)
+      setLoadError(message)
+      say(message, true)
+    }
+  }
+
+  // One key per (view, namespace) so a slow response for the screen we have
+  // already left can never paint over the one we are on.
+  const loadKey = createMemo(() => {
+    const v = view()
+    const parts: unknown[] = [store.stack.length, v.type, effNs(), cluster()]
+    if (v.type === "table") parts.push(v.kind, v.node, v.prefix)
+    if (v.type === "containers") parts.push(v.pod)
+    if (v.type === "text") parts.push(v.name, v.title)
+    return JSON.stringify(parts)
+  })
+
+  createEffect(
+    on(loadKey, (key) => {
+      void fetchTable(view(), key)
+    }),
+  )
+
+  // k9s redraws every couple of seconds; logs follow the same beat.
+  // The resource list costs fourteen kubectl calls, so it only reloads on
+  // entry, on a namespace change or on ctrl-r.
+  const timer = setInterval(() => {
+    if (view().type !== "resources") void fetchTable(view(), loadKey())
+    refreshLoad()
+  }, 3000)
+  onCleanup(() => clearInterval(timer))
+
+  // ---------------------------------------------------------------- derived
+
+  const sort = createMemo<Sort | undefined>(() => {
+    const t = table()
+    const v = tableView()
+    if (!t) return undefined
+    return v?.sort ?? defaultSort(t.columns)
+  })
+
+  // ctrl-z: only rows whose status is not healthy, as in helmsman.
+  const [problemsOnly, setProblemsOnly] = createSignal(false)
+  const [armed, setArmed] = createSignal<{ what: string; at: number }>()
+
+  const rows = createMemo<Row[]>(() => {
+    const t = table()
+    const v = view()
+    if (!t) return []
+    const sorted = v.type === "table" ? sortRows(t, sort()!) : t.rows
+    const filtered = filterRows(sorted, v.type === "table" || v.type === "containers" ? v.filter : "")
+    if (!problemsOnly() || v.type !== "table") return filtered
+    const status = t.columns.indexOf("STATUS")
+    if (status < 0) return filtered
+    return filtered.filter((row) => row.name !== "all" && !/^(Running|Completed|Succeeded|Active|Ready|Bound|Available)$/i.test(row.cells[status] ?? ""))
+  })
+
+  const pickerRows = createMemo<Row[]>(() =>
+    counts().map((item) => ({ name: item.name, cells: [item.name, item.alias, String(item.count)] })),
+  )
+
+  // Data rows that fit between the frame's column header and its bottom edge.
+  // Views without a column header (text, help) get that one line back.
+  const bodyRows = () => {
+    const v = view().type
+    const base = dimensions().height - 12 - (prompt() ? 3 : 0)
+    return Math.max(1, v === "text" || v === "help" ? base + 1 : base)
+  }
+
+  const lines = createMemo(() => {
+    const body = text() ?? ""
+    let all = body.replace(/\n+$/, "").split("\n")
+    const v = view()
+    if (v.type === "text" && v.filter) {
+      const needle = v.filter.toLowerCase()
+      all = all.filter((line) => line.toLowerCase().includes(needle))
+    }
+    if (!wrap()) return all
+    // Soft wrap, as k9s's `w`: long log lines continue on the next row.
+    const width = Math.max(10, inner() - 2)
+    return all.flatMap((line) => {
+      if (line.length <= width) return [line]
+      const parts: string[] = []
+      for (let i = 0; i < line.length; i += width) parts.push(line.slice(i, i + width))
+      return parts
+    })
+  })
+
+  const listLength = () => {
+    const v = view()
+    if (v.type === "resources") return pickerRows().length
+    if (v.type === "text") return lines().length
+    return rows().length
+  }
+
+  const clampSelection = (index: number) => {
+    const max = Math.max(0, listLength() - 1)
+    const next = Math.min(max, Math.max(0, index))
+    setSelected(next)
+    const visible = bodyRows()
+    if (next < top()) setTop(next)
+    else if (next >= top() + visible) setTop(next - visible + 1)
+    const current = currentRow()
+    if (current) patchView({ selKey: `${current.ns ?? ""}/${current.name}` })
+  }
+
+  const currentRow = (): Row | undefined => {
+    const v = view()
+    if (v.type === "resources") return pickerRows()[selected()]
+    if (v.type === "table" || v.type === "containers") return rows()[selected()]
+    return undefined
+  }
+
+  // After a refresh the cursor stays on the same object, not the same index.
+  createEffect(
+    // selKey is a dependency too: the first visit to the contexts list sets it after the rows have arrived.
+    on([rows, pickerRows, () => (view() as { selKey?: string }).selKey], () => {
+      const v = view()
+      if (v.type !== "table" && v.type !== "containers") return
+      const key = v.selKey
+      if (!key) return
+      const list = rows()
+      const found = list.findIndex((row) => `${row.ns ?? ""}/${row.name}` === key)
+      if (found >= 0 && found !== selected()) setSelected(found)
+      else if (found < 0 && selected() >= list.length) setSelected(Math.max(0, list.length - 1))
+    }),
+  )
+
+  // ---------------------------------------------------------------- actions
+
+  const rowNs = (row: Row) => row.ns ?? (effNs() === "all" ? undefined : effNs())
+
+  const openText = (name: string, title: string, fetch: () => Promise<string>, follow = false) =>
+    push({ type: "text", name, title, fetch, follow, filter: "" })
+
+  const describe = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    openText("describe", `describe(${forNs ? forNs + "/" : ""}${row.name})`, () =>
+      sdk.client.experimental.kube
+        .describe({ kind, name: row.name, ...(forNs ? { namespace: forNs } : {}), ...withCluster() })
+        .then((r) => (r.data?.text ?? String((r.error as any)?.message ?? ""))),
+    )
+  }
+
+  const kubectlArgs = (args: string[]) => [...(cluster() ? [`--context=${cluster()}`] : []), ...args]
+
+  // Destructive keys need a second press within five seconds: the flash line says what will happen.
+  const confirmed = (what: string): boolean => {
+    const pending = armed()
+    if (pending && pending.what === what && Date.now() - pending.at < 5000) {
+      setArmed(undefined)
+      return true
+    }
+    setArmed({ what, at: Date.now() })
+    say(`Press again within 5s to confirm: ${what}`)
+    return false
+  }
+
+  const runKubectl = (args: string[], done: string) =>
+    execFile("kubectl", kubectlArgs(args), { timeout: 120_000 }, (error, _out, stderr) => {
+      if (error) return say((stderr || error.message).trim().split("\n")[0] ?? "kubectl failed", true)
+      say(done)
+      void fetchTable(view(), loadKey())
+    })
+
+  const node = (row: Row, action: "cordon" | "uncordon" | "drain") => {
+    if (row.name === "all") return say("Pick a node first.", true)
+    if (action === "drain") {
+      if (!confirmed(`drain node ${row.name}`)) return
+      return runKubectl(["drain", row.name, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=60s"], `Drained ${row.name}`)
+    }
+    runKubectl([action, row.name], `${action === "cordon" ? "Cordoned" : "Uncordoned"} ${row.name}`)
+  }
+
+  const remove = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    if (kind === "secrets" || row.name === "all") return say("Not deleting that here.", true)
+    if (!confirmed(`delete ${kind} ${forNs ? `${forNs}/` : ""}${row.name}`)) return
+    runKubectl(["delete", kind, row.name, ...(forNs ? ["-n", forNs] : [])], `Deleted ${row.name}`)
+  }
+
+  const podShell = (row: Row, mode: "shell" | "attach" | "forward") => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Select a pod in a namespace first.", true)
+    const ctx = cluster() ? `--context=${cluster()} ` : ""
+    const target = `${ctx}-n ${forNs}`
+    const script =
+      mode === "shell"
+        ? `kubectl ${target} exec -it ${row.name} -- sh -c 'command -v bash >/dev/null && exec bash || exec sh'`
+        : mode === "attach"
+          ? `kubectl ${target} attach -it ${row.name}`
+          : `P=$(kubectl ${target} get pod ${row.name} -o jsonpath='{.spec.containers[0].ports[0].containerPort}'); [ -n "$P" ] || { echo "pod ${row.name} declares no container port"; sleep 2; exit 1; }; echo "forwarding localhost:$P -> ${row.name}:$P (ctrl-c to stop)"; kubectl ${target} port-forward ${row.name} $P:$P`
+    void runInteractive({ renderer, command: "sh", args: ["-c", script] }).catch((error: unknown) => say(error instanceof Error ? error.message : String(error), true))
+  }
+
+  // Opens the live object in $KUBE_EDITOR / $VISUAL / $EDITOR (nvim) via
+  // `kubectl edit`: :wq applies the change, :q! discards it. kubectl itself
+  // validates and re-opens on error, so nothing is applied half-way.
+  const yaml = (kind: string, row: Row) => {
+    if (kind === "secrets") return say("Secret values are never shown — use describe for key names and sizes.", true)
+    const forNs = rowNs(row)
+    const editor = process.env.KUBE_EDITOR || process.env.VISUAL || process.env.EDITOR || "nvim"
+    void runInteractive({
+      renderer,
+      // kubectl's own "Edit cancelled, no changes made." goes to stderr and would stay in the
+      // terminal after nami exits; the editor only needs stdin and stdout.
+      command: "sh",
+      args: ["-c", 'exec kubectl "$@" 2>/dev/null', "sh", ...(cluster() ? [`--context=${cluster()}`] : []), "edit", kind, row.name, ...(forNs ? ["-n", forNs] : [])],
+      env: { KUBE_EDITOR: editor },
+    }).then(
+      (code) => {
+        if (code === 0) say(`${kind}/${row.name}: editor closed — changes (if any) applied`)
+        else say(`kubectl edit exited with code ${code}`, true)
+      },
+      (error) => say(String(error?.message ?? error), true),
+    )
+  }
+
+  const logs = (forNs: string, pod: string, container: string | undefined, previous: boolean) =>
+    openText(
+      previous ? "logs previous" : "logs",
+      `logs(${forNs}/${pod}${container ? ":" + container : ""})`,
+      () =>
+        sdk.client.experimental.kube
+          .podLogs({ namespace: forNs, pod, tail: "400", ...(container ? { container } : {}), ...(previous ? { previous: "true" } : {}), ...withCluster() } as any)
+          .then((r) => (r.data?.text ?? String((r.error as any)?.message ?? ""))),
+      !previous,
+    )
+
+  const podLogs = async (row: Row, previous: boolean) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Select a pod in a namespace first.", true)
+    const list = await sdk.client.experimental.kube.containers({ namespace: forNs, pod: row.name, ...withCluster() }).then((r) => r.data ?? [], () => [])
+    if (list.length > 1) {
+      say("This pod has several containers — pick one.")
+      return push({ type: "containers", ns: forNs, pod: row.name, filter: "" })
+    }
+    logs(forNs, row.name, undefined, previous)
+  }
+
+  // Points the screen at one cluster. Namespace goes back to "all": a namespace
+  // from the previous cluster means nothing here.
+  const useCluster = (name: string) => {
+    setCluster(name)
+    setNsSignal("all")
+    setPickedNode(undefined)
+    say(`Cluster ${name}`)
+  }
+
+  const enter = () => {
+    const v = view()
+    const row = currentRow()
+    if (!row) return
+    if (v.type === "table" && v.kind === "contexts") {
+      useCluster(row.name)
+      return push({ type: "table", kind: "nodes", filter: "" })
+    }
+    if (v.type === "resources") return openKind(row.name)
+    if (v.type === "containers") return logs(v.ns, v.pod, row.name, false)
+    if (v.type !== "table") return
+    const def = resolveKind(v.kind)
+    if (v.kind === "namespaces") {
+      useNamespace(row.name)
+      const node = pickedNode()
+      setPickedNode(undefined)
+      return push(node ? { type: "table", kind: "pods", node, owner: node, filter: "" } : { type: "table", kind: "pods", filter: "" })
+    }
+    if (v.kind === "nodes") {
+      // The `all` row is every node's pods, not a node called "all".
+      setPickedNode(row.name === "all" ? undefined : row.name)
+      return push({ type: "table", kind: "namespaces", filter: "" })
+    }
+    if (v.kind === "pods") {
+      const forNs = rowNs(row)
+      if (!forNs) return
+      return push({ type: "containers", ns: forNs, pod: row.name, filter: "" })
+    }
+    if (def.hasPods) return push({ type: "table", kind: "pods", ns: rowNs(row) ?? "all", prefix: row.name, owner: row.name, filter: "" })
+    if (v.kind === "events") return
+    if (v.kind === "secrets") return describe(v.kind, row)
+    return yaml(v.kind, row)
+  }
+
+  const openKind = (token: string, argument?: string) => {
+    const def = resolveKind(token)
+    if (argument?.startsWith("/")) {
+      push({ type: "table", kind: def.kind, filter: argument.slice(1) })
+    } else {
+      if (argument) useNamespace(argument)
+      push({ type: "table", kind: def.kind, filter: "" })
+    }
+    say(`Viewing v1/${def.kind}${CLUSTER_SCOPED.has(def.kind) ? "" : ` in namespace ${effNs()}`}`)
+  }
+
+  const runCommand = (value: string) => {
+    const [head, ...rest] = value.trim().split(/\s+/)
+    if (!head) return
+    const word = head.toLowerCase()
+    if (["q", "quit", "q!", "exit"].includes(word)) return dialog.clear()
+    if (["help", "?"].includes(word)) return setMore({ query: "", index: 0 })
+    if (["alias", "aliases", "a"].includes(word)) return push({ type: "resources" })
+    if (["xray", "pulse", "popeye", "pf", "portforward", "pu", "dir"].includes(word))
+      return say(`:${word} is not available in nami's /k8s browser.`, true)
+    if (resolveKind(word).kind === "contexts") {
+      // `:ctx` lists the clusters, `:ctx name` jumps straight into one.
+      if (!rest[0]) return push({ type: "table", kind: "contexts", filter: "" })
+      useCluster(rest[0])
+      return push({ type: "table", kind: "pods", filter: "" })
+    }
+    if (!knownCommands().includes(word)) {
+      const hint = didYouMean(word, knownCommands())
+      if (hint && !/[./]/.test(word)) return say(`command not found: ${word} — did you mean :${hint}?`, true)
+    }
+    openKind(word, rest[0])
+  }
+
+  const toggleSort = (column: string) => {
+    const v = tableView()
+    const t = table()
+    if (!v || !t || !t.columns.includes(column)) return say(`No ${column} column here.`, true)
+    const current = sort()
+    patchView({ sort: { column, desc: current?.column === column ? !current.desc : false } })
+  }
+
+  const copy = (value: string, label: string) => {
+    if (!clipboard.write) return say("Clipboard not available.", true)
+    void clipboard.write(value).then(
+      () => say(`${label} copied to clipboard`),
+      (error) => toast.error(error),
+    )
+  }
+
+  const textStart = () => Math.max(0, Math.min(scroll(), Math.max(0, lines().length - bodyRows())))
+
+  const move = (delta: number) => {
+    const v = view()
+    if (v.type === "text") return setScroll(Math.max(0, textStart() + delta))
+    clampSelection(selected() + delta)
+  }
+  const wheel = smoothCursor(move)
+
+  const jump = (target: "top" | "bottom") => {
+    const v = view()
+    if (v.type === "text") return setScroll(target === "top" ? 0 : Number.MAX_SAFE_INTEGER)
+    clampSelection(target === "top" ? 0 : listLength() - 1)
+  }
+
+  // ---------------------------------------------------------------- keys
+
+  // Escape goes through the keymap, not useKeyboard: the dialog's own escape
+  // binding closes everything and would win otherwise. Esc steps back one
+  // level — first dropping a filter or the prompt, like k9s.
+  const onEscape = () => {
+          if (more()) return setMore(undefined)
+          if (prompt()) return setPrompt(undefined)
+          const v = view()
+          if ((v.type === "table" || v.type === "containers" || v.type === "text") && v.filter) return patchView({ filter: "" })
+          back()
+  }
+
+  useKeyboard((evt) => {
+    if (evt.name === "escape") {
+      evt.preventDefault()
+      evt.stopPropagation()
+      return onEscape()
+    }
+    const handled = () => {
+      evt.preventDefault()
+      evt.stopPropagation()
+    }
+    const m = more()
+    if (m) {
+      handled()
+      const count = moreItems().length
+      if (evt.name === "escape" || evt.name === "return") return setMore(undefined)
+      if (evt.name === "down" || (evt.ctrl && evt.name === "n") || evt.name === "tab") return setMore({ ...m, index: Math.min(m.index + 1, Math.max(0, count - 1)) })
+      if (evt.name === "up" || (evt.ctrl && evt.name === "k") || (evt.shift && evt.name === "tab")) return setMore({ ...m, index: Math.max(0, m.index - 1) })
+      if (evt.name === "backspace") return setMore({ query: m.query.slice(0, -1), index: 0 })
+      if (evt.ctrl && evt.name === "u") return setMore({ query: "", index: 0 })
+      const typed = evt.sequence
+      if (!evt.ctrl && !evt.meta && typed && typed.length === 1 && typed >= " ") setMore({ query: m.query + typed, index: 0 })
+      return
+    }
+    const p = prompt()
+    if (p) {
+      handled()
+      if (evt.name === "return") {
+        setPrompt(undefined)
+        // Enter runs exactly what is in the prompt; Tab is what completes it.
+        if (p.kind === ":") return runCommand(p.value)
+        const v = view()
+        if (v.type === "table" || v.type === "containers" || v.type === "text") patchView({ filter: p.value })
+        setSelected(0)
+        setTop(0)
+        return
+      }
+      if (evt.name === "backspace") return setPrompt({ kind: p.kind, value: p.value.slice(0, -1) })
+      if (evt.ctrl && evt.name === "u") return setPrompt({ kind: p.kind, value: "" })
+      if (evt.name === "tab" || evt.name === "right") {
+        if (p.kind === ":") return setPrompt({ kind: ":", value: p.value + suggest(p.value) })
+        return
+      }
+      const seq = evt.sequence
+      if (!evt.ctrl && !evt.meta && seq && seq.length === 1 && seq >= " ") {
+        const value = p.value + seq
+        setPrompt({ kind: p.kind, value })
+        // Filter is live, like k9s: rows narrow as you type.
+        if (p.kind === "/") {
+          const v = view()
+          if (v.type === "table" || v.type === "containers" || v.type === "text") patchView({ filter: value })
+          setSelected(0)
+          setTop(0)
+        }
+      }
+      return
+    }
+
+    handled()
+    const v = view()
+    const row = currentRow()
+    const name = evt.name
+    const seq = evt.sequence
+
+    if (evt.ctrl && name === "c") return dialog.clear()
+    if (seq === ":") return setPrompt({ kind: ":", value: "" })
+    if (seq === "/" && (v.type === "table" || v.type === "containers" || v.type === "text")) return setPrompt({ kind: "/", value: v.filter })
+    if (seq === "E" && lastError) return openText("error", "error", async () => lastError)
+    if (seq === "?") return setMore({ query: "", index: 0 })
+    if (evt.ctrl && name === "a") return push({ type: "resources" })
+    if (evt.ctrl && name === "r") return void fetchTable(v, loadKey())
+    if (name === "q" && !evt.ctrl) return back()
+
+    // Namespace hotkeys: 0 = all, 1..9 = favourites, as k9s.
+    if (seq && /^[0-9]$/.test(seq) && v.type !== "text" && v.type !== "help") {
+      const list = favorites()
+      const chosen = list[Number(seq)]
+      if (chosen) useNamespace(chosen)
+      return
+    }
+
+    if (name === "up" || seq === "k") return move(-1)
+    if (name === "down" || seq === "j") return move(1)
+    if (name === "pageup" || (evt.ctrl && name === "b")) return move(-bodyRows())
+    if (name === "pagedown" || (evt.ctrl && name === "f")) return move(bodyRows())
+    if (evt.ctrl && name === "d" && v.type === "text") return move(Math.floor(bodyRows() / 2))
+    if (evt.ctrl && name === "u" && v.type === "text") return move(-Math.floor(bodyRows() / 2))
+    if (seq === "w" && v.type === "text") {
+      setWrap((value) => !value)
+      return say(wrap() ? "Wrap on" : "Wrap off")
+    }
+    if (name === "home" || seq === "g") return jump("top")
+    if (name === "end" || seq === "G") return jump("bottom")
+    if (name === "return") return enter()
+
+    if (v.type === "table" || v.type === "containers") {
+      if (seq === "N") return toggleSort("NAME")
+      if (seq === "A") return toggleSort("AGE")
+      if (seq === "S") return toggleSort("STATUS")
+      if (seq === "P") return toggleSort("NAMESPACE")
+      if (seq === "c" && row && !(v.type === "table" && v.kind === "nodes")) return copy(row.name, "Name")
+      if (seq === "n" && row?.ns) return copy(row.ns, "Namespace")
+    }
+    if (v.type === "table" && v.kind !== "contexts") {
+      if (seq === "d" && row) return describe(v.kind, row)
+      if (seq === "y" && row) return yaml(v.kind, row)
+      if (seq === "l" && row && v.kind === "pods") return void podLogs(row, false)
+      if (seq === "L" && row && v.kind === "pods") return void podLogs(row, true)
+      if (seq === "u" && row && v.kind === "namespaces") return useNamespace(row.name)
+      if (seq === "o" && row && v.kind === "pods") {
+        const at = table()?.columns.indexOf("NODE") ?? -1
+        const nodeName = at >= 0 ? row.cells[at] : undefined
+        return nodeName ? push({ type: "table", kind: "nodes", filter: nodeName }) : say("This pod is not scheduled on a node yet.", true)
+      }
+      if (v.kind === "pods" && row) {
+        if (seq === "s") return podShell(row, "shell")
+        if (seq === "a") return podShell(row, "attach")
+        if (seq === "p") return podShell(row, "forward")
+      }
+      if (v.kind === "nodes" && row) {
+        if (seq === "c") return node(row, "cordon")
+        if (seq === "u") return node(row, "uncordon")
+        if (seq === "r") return node(row, "drain")
+        if (seq === "p") return enter()
+      }
+      if (evt.ctrl && name === "d" && row && !["namespaces", "nodes"].includes(v.kind)) return remove(v.kind, row)
+      if (evt.ctrl && name === "z") {
+        setProblemsOnly((value) => !value)
+        return say(problemsOnly() ? "Problems only" : "All rows")
+      }
+    }
+    if (v.type === "containers") {
+      if (seq === "l" && row) return logs(v.ns, v.pod, row.name, false)
+      if (seq === "L" && row) return logs(v.ns, v.pod, row.name, true)
+    }
+    if (v.type === "text" && seq === "c") return copy(lines().join("\n"), "Output")
+    if (v.type === "text" && seq === " ") return move(bodyRows())
+  })
+
+  // ---------------------------------------------------------------- menu
+
+  // The header shows only the handful of keys that matter on the page, then `<?> more`: the help screen lists every
+  // key of the current view. The full set is still bound; this is only what the header advertises.
+  const menu = createMemo<Hotkey[]>(() => {
+    const v = view()
+    if (v.type === "help") return [{ key: "esc", desc: "Back" }]
+    if (v.type === "text") return [{ key: "esc", desc: "Back" }, { key: "/", desc: "Filter" }, { key: "c", desc: "Copy" }, { key: "?", desc: "more" }]
+    if (v.type === "resources") return [{ key: "enter", desc: "Open" }, { key: "?", desc: "more" }]
+    if (v.type === "table" && v.kind === "contexts") return [{ key: "enter", desc: "Use" }, { key: "?", desc: "more" }]
+    const items: Hotkey[] = []
+    if (v.type === "containers") items.push({ key: "l", desc: "Logs" })
+    else {
+      if (v.kind !== "secrets") items.push({ key: "y", desc: "YAML" })
+      items.push({ key: "d", desc: "Describe" })
+      if (v.kind === "pods") items.push({ key: "l", desc: "Logs" }, { key: "o", desc: "Node" }, { key: "s", desc: "Shell" }, { key: "p", desc: "Forward" })
+      if (v.kind === "nodes") items.push({ key: "p", desc: "Pods" })
+      if (v.kind === "namespaces") items.push({ key: "u", desc: "Use" })
+    }
+    return [...items, { key: "?", desc: "more" }]
+  })
+
+  // ---------------------------------------------------------------- render
+
+  const bold = TextAttributes.BOLD
+  const W = () => dimensions().width
+  const inner = () => W() - 2
+
+  const headerLine = (index: number): JSX.Element => {
+    const i = info()
+    return chromeHeaderLine({
+      index,
+      width: W(),
+      menu: menu(),
+      numbers: favorites(),
+      labels: [
+        ["Context:", `${i?.context ?? "…"} [RO]`],
+        ["Cluster:", shortenValue(i?.cluster ?? "")],
+        ["User:", shortenValue(i?.user ?? "")],
+        ["Version:", VERSION],
+        ["K8s Rev:", i?.version ?? ""],
+        ["CPU:", load()?.cpu ?? ""],
+        ["MEM:", load()?.mem ?? ""],
+      ],
+    })
+  }
+
+  // What the frame says about the screen: `pods(all)[13]` for a table, the
+  // path for logs/yaml, plain "Help".
+  const titleParts = () => {
+    const v = view()
+    if (v.type === "resources") return { name: "resources", scope: effNs(), count: pickerRows().length }
+    if (v.type === "table") return { name: v.kind, scope: CLUSTER_SCOPED.has(v.kind) ? "all" : effNs(), count: rows().length, filter: v.filter }
+    if (v.type === "containers") return { name: "containers", scope: `${v.ns}/${v.pod}`, count: rows().length, filter: v.filter }
+    return undefined
+  }
+
+  const frameTitle = (): JSX.Element => {
+    const v = view()
+    const parts = titleParts()
+    if (parts) return chromeFrameTitle(parts)
+    if (v.type === "text")
+      return (
+        <>
+          <span style={{ fg: K9S.aqua, bold: true }}>{v.title}</span>
+          <span style={{ fg: K9S.aqua }}>{v.filter ? ` </${v.filter}>` : ""}</span>
+        </>
+      )
+    return <span style={{ fg: K9S.aqua, bold: true }}>Help</span>
+  }
+
+  const titleLength = () => {
+    const v = view()
+    const parts = titleParts()
+    if (parts) return frameTitleLength(parts)
+    if (v.type === "text") return v.title.length + (v.filter ? v.filter.length + 4 : 0)
+    return 4
+  }
+
+  const frameColor = () => (prompt() ? K9S.dodger : K9S.sky)
+
+  const topBorder = (): JSX.Element => chromeTopBorder({ width: W(), color: frameColor(), title: frameTitle(), titleLength: titleLength() })
+
+  const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: W(), color: frameColor() })
+
+  // Column layout for the current table: widest cell per column, squeezed
+  // from the widest down until the line fits inside the frame.
+  const layout = createMemo(() => {
+    const t = table()
+    const v = view()
+    if (!t || v.type === "resources" || v.type === "text" || v.type === "help") return undefined
+    const marker = sort()?.column
+    const widths = t.columns.map((column, index) => {
+      const cells = rows().map((row) => (row.cells[index] ?? "").length)
+      return Math.max(column.length + (column === marker ? 1 : 0), ...cells) + 2
+    })
+    const budget = inner() - 1
+    let total = widths.reduce((a, b) => a + b, 0)
+    // Too wide: drop the least useful columns whole (width 0) before squeezing any text.
+    for (const name of DROP_ORDER) {
+      if (total <= budget) break
+      const at = t.columns.indexOf(name)
+      if (at < 0 || widths[at] === 0) continue
+      total -= widths[at]!
+      widths[at] = 0
+    }
+    // NAMESPACE and NAME are what the eye reads first: they are squeezed last. Other wide columns
+    // (node names, IPs, images) are trimmed first, then whole columns are dropped from the right.
+    // A row longer than the frame wraps and shears the lines under it while scrolling.
+    const protectedAt = [t.columns.indexOf("NAME"), t.columns.indexOf("NAMESPACE")]
+    for (const floor of [16, 10]) {
+      while (total > budget) {
+        const candidates = widths.map((w, i) => (protectedAt.includes(i) ? -1 : w))
+        const widest = candidates.indexOf(Math.max(...candidates))
+        if (widest < 0 || widths[widest]! <= floor) break
+        widths[widest]!--
+        total--
+      }
+    }
+    for (let at = t.columns.length - 1; total > budget && at >= 0; at--) {
+      if (widths[at] === 0 || protectedAt.includes(at)) continue
+      total -= widths[at]!
+      widths[at] = 0
+    }
+    while (total > budget) {
+      const widest = widths.indexOf(Math.max(...widths))
+      if (widths[widest]! <= 10) break
+      widths[widest]!--
+      total--
+    }
+    return widths
+  })
+
+  const columnHeader = (): JSX.Element => {
+    const t = table()
+    const widths = layout()
+    const s = sort()
+    if (!t || !widths) return <text> </text>
+    return (
+      <text wrapMode="none">
+        <span style={{ fg: frameColor(), bold: true }}>│</span>
+        <span> </span>
+        {t.columns.map((column, index) => {
+          if (widths[index] === 0) return ""
+          const active = column === s?.column
+          const arrow = active ? (s!.desc ? "↓" : "↑") : ""
+          const room = widths[index]! - column.length - arrow.length
+          const right = isRightAligned(column)
+          return (
+            <>
+              <span>{right ? " ".repeat(Math.max(0, room - 1)) : ""}</span>
+              <span style={{ fg: active ? K9S.sky : K9S.white }}>{column}</span>
+              <span style={{ fg: K9S.aqua, bold: true }}>{arrow}</span>
+              <span>{right ? " " : " ".repeat(Math.max(0, room))}</span>
+            </>
+          )
+        })}
+        <span>{" ".repeat(Math.max(0, inner() - 1 - widths.reduce((a, b) => a + b, 0)))}</span>
+        <span style={{ fg: frameColor(), bold: true }}>│</span>
+      </text>
+    )
+  }
+
+  const sideLine = (children: JSX.Element, background?: string): JSX.Element => chromeSideLine({ color: frameColor(), children, background })
+
+  const rowLine = (row: Row, index: number): JSX.Element => {
+    const t = table()!
+    const widths = layout()!
+    const active = index === selected()
+    const color = active ? K9S.black : rowColor(t, row)
+    const bg = active ? K9S.sky : undefined
+    const used = widths.reduce((a, b) => a + b, 0)
+    return (
+      <text wrapMode="none">
+        <span style={{ fg: frameColor(), bold: true }}>│</span>
+        <span style={{ fg: color, bg, bold: active }}>
+          {" " + t.columns.map((column, c) => (widths[c] === 0 ? "" : isRightAligned(column) ? pad(row.cells[c] ?? "", widths[c]! - 1, true) + " " : pad(row.cells[c] ?? "", widths[c]!))).join("").slice(0, Math.max(0, inner() - 1)) + " ".repeat(Math.max(0, inner() - 1 - used))}
+        </span>
+        <span style={{ fg: frameColor(), bold: true }}>│</span>
+      </text>
+    )
+  }
+
+  const emptyLine = (): JSX.Element => sideLine(<span>{" ".repeat(inner())}</span>)
+
+  const pickerLine = (row: Row, index: number): JSX.Element => {
+    const active = index === selected()
+    const count = Number(row.cells[2])
+    // Empty kinds are grey, kinds that have objects are k9s blue.
+    const color = active ? K9S.black : count > 0 ? K9S.sky : K9S.slate
+    const text = " " + pad(row.cells[0]!, 28) + pad(row.cells[1]!, 10) + pad(String(count), 8, true)
+    return sideLine(<span style={{ fg: color, bg: active ? K9S.sky : undefined, bold: active }}>{pad(text, inner())}</span>)
+  }
+
+  const pickerHeader = (): JSX.Element =>
+    sideLine(<span style={{ fg: K9S.white }}>{pad(" " + pad("NAME", 28) + pad("ALIAS", 10) + pad("COUNT", 8, true), inner())}</span>)
+
+  const textLine = (line: string): JSX.Element => {
+    const v = view()
+    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: K9S.sky }}>{pad(" " + line, inner())}</span>)
+    // Clip across segments so a long line never pushes the frame's edge out.
+    let room = inner() - 1
+    const parts = yamlSegments(line).flatMap((segment) => {
+      if (room <= 0) return []
+      const text = segment.text.length > room ? segment.text.slice(0, room) : segment.text
+      room -= text.length
+      return [{ text, fg: segment.fg }]
+    })
+    return sideLine(
+      <>
+        <span> </span>
+        {parts.map((part) => (
+          <span style={{ fg: part.fg }}>{part.text}</span>
+        ))}
+        <span>{" ".repeat(Math.max(0, room))}</span>
+      </>,
+    )
+  }
+
+  const helpColumns = (): string[][] => {
+    const resource = [
+      "<0>        all",
+      "<1>        favourite namespace",
+      "<c>        Copy name",
+      "<n>        Copy namespace",
+      "<d>        Describe",
+      "<y>        Edit YAML in vim (kubectl edit)",
+      "<l>        Logs",
+      "<shift-l>  Logs Previous",
+      "<o>        Show Node (pod)",
+      "<s>        Shell (pod)",
+      "<a>        Attach (pod)",
+      "<p>        Port-Forward (pod) / Pods (node)",
+      "<c r u>    Cordon / Drain / Uncordon (node)",
+      "<ctrl-d>   Delete (press twice)",
+      "<ctrl-z>   Problems only",
+      "<u>        Use namespace",
+      "<ctrl-r>   Refresh",
+      "<shift-a>  Sort Age",
+      "<shift-n>  Sort Name",
+      "<shift-p>  Sort Namespace",
+      "<shift-s>  Sort Status",
+    ]
+    const general = [
+      "<ctrl-a>   Aliases",
+      "<q>        Back",
+      "<esc>      Back/Clear",
+      "<:ctx>     Pick cluster (:ctx name)",
+      "<:cmd>     Command mode",
+      "</term>    Filter mode",
+      "<?>        All commands",
+      "<shift-e>  Last error, full text",
+      "<:q>       Quit",
+      "<enter>    View / drill down",
+      "<tab>      Complete command",
+    ]
+    const navigation = ["<j>        Down", "<k>        Up", "<g>        Goto Top", "<shift-g>  Goto Bottom", "<ctrl-f>   Page Down", "<ctrl-b>   Page Up"]
+    return [resource, general, navigation]
+  }
+
+  const moreItems = createMemo(() => {
+    const query = (more()?.query ?? "").toLowerCase()
+    const all = helpColumns().flat().map((line) => {
+      const hit = /^(<[^>]*>)\s+(.*)$/.exec(line)
+      return { key: hit?.[1] ?? "", desc: hit?.[2] ?? line }
+    })
+    const sorted = all.sort((a, b) => a.desc.localeCompare(b.desc))
+    if (!query) return sorted
+    const subsequence = (text: string) => {
+      let at = 0
+      for (const ch of query) {
+        at = text.indexOf(ch, at)
+        if (at < 0) return false
+        at++
+      }
+      return true
+    }
+    return sorted.filter((item) => subsequence(`${item.key} ${item.desc}`.toLowerCase()))
+  })
+
+  const morePopup = (): JSX.Element => {
+    const width = Math.min(58, W() - 4)
+    const items = moreItems()
+    const rowsShown = Math.max(1, Math.min(10, items.length, dimensions().height - HEADER_ROWS - 8))
+    const index = Math.min(more()?.index ?? 0, Math.max(0, items.length - 1))
+    const start = Math.max(0, Math.min(index - Math.floor(rowsShown / 2), items.length - rowsShown))
+    const keyWidth = 12
+    return (
+      <box
+        position="absolute"
+        zIndex={100}
+        left={Math.floor((W() - width) / 2)}
+        top={HEADER_ROWS + 1}
+        width={width}
+        height={rowsShown + 4}
+        flexDirection="column"
+        backgroundColor={K9S.bg}
+        border
+        borderStyle="single"
+        borderColor={K9S.aqua}
+        title=" Commands "
+        titleAlignment="center"
+      >
+        <text wrapMode="none">
+          <span style={{ fg: K9S.aqua }}>{" ⌕ "}</span>
+          <span style={{ fg: K9S.white }}>{(more()?.query ?? "") + "▏"}</span>
+        </text>
+        {items.slice(start, start + rowsShown).map((item, offset) => {
+          const selected = start + offset === index
+          return (
+            <text wrapMode="none">
+              <span style={{ fg: selected ? K9S.bg : K9S.dodger, bg: selected ? K9S.dodger : undefined, bold: true }}>{" " + pad(item.key, keyWidth)}</span>
+              <span style={{ fg: selected ? K9S.bg : K9S.white, bg: selected ? K9S.dodger : undefined }}>{pad(item.desc, width - keyWidth - 5)}</span>
+            </text>
+          )
+        })}
+        <text wrapMode="none">
+          <span style={{ fg: K9S.dodger }}>{pad("  ↑↓ choose  ·  Esc close", width - 2)}</span>
+        </text>
+      </box>
+    )
+  }
+
+  const helpBody = (): JSX.Element[] => {
+    const columns = helpColumns()
+    const heads = ["RESOURCE", "GENERAL", "NAVIGATION"]
+    const width = Math.floor((inner() - 2) / 3)
+    const count = Math.max(...columns.map((column) => column.length))
+    const out: JSX.Element[] = [sideLine(<span style={{ fg: K9S.sky }}>{" " + heads.map((head) => pad(head, width)).join("") + " ".repeat(Math.max(0, inner() - 1 - width * 3))}</span>)]
+    for (let line = 0; line < count; line++) {
+      out.push(
+        sideLine(
+          <>
+            <span> </span>
+            {columns.map((column) => {
+              const entry = column[line] ?? ""
+              const split = entry.indexOf(">") + 1
+              return (
+                <>
+                  <span style={{ fg: K9S.dodger, bold: true }}>{entry.slice(0, split).padEnd(split)}</span>
+                  <span style={{ fg: K9S.white }}>{pad(entry.slice(split), width - split)}</span>
+                </>
+              )
+            })}
+            <span>{" ".repeat(Math.max(0, inner() - 1 - width * 3))}</span>
+          </>,
+        ),
+      )
+    }
+    return out
+  }
+
+  const promptBox = (): JSX.Element => {
+    const p = prompt()!
+    return chromePromptBox({ width: W(), prompt: p, hint: p.kind === ":" ? suggest(p.value) : "" })
+  }
+
+  const visibleRows = createMemo(() => {
+    const v = view()
+    const start = top()
+    const size = bodyRows()
+    if (v.type === "resources") return pickerRows().slice(start, start + size)
+    if (v.type === "table" || v.type === "containers") return rows().slice(start, start + size)
+    return []
+  })
+
+  const textWindow = createMemo(() => {
+    const start = textStart()
+    return lines().slice(start, start + bodyRows())
+  })
+
+  const crumbs = (): JSX.Element =>
+    crumbsLine(
+      store.stack.map((item) =>
+        item.type === "table" ? item.kind : item.type === "containers" ? "containers" : item.type === "text" ? item.name : item.type,
+      ),
+    )
+
+  const flashLine = (): JSX.Element => chromeFlashLine({ width: W(), flash: flash() })
+
+  const padLines = (count: number): JSX.Element[] => Array.from({ length: Math.max(0, count) }, () => emptyLine())
+
+  return (
+    <box
+      flexDirection="column"
+      width={W()}
+      height={dimensions().height}
+      backgroundColor={K9S.bg}
+      onMouseScroll={wheel}
+    >
+      {Array.from({ length: HEADER_ROWS }, (_, index) => headerLine(index))}
+      <Show when={prompt()}>{promptBox()}</Show>
+      {topBorder()}
+      <Switch>
+        <Match when={view().type === "help"}>
+          {helpBody()}
+          {padLines(bodyRows() - helpBody().length)}
+        </Match>
+        <Match when={view().type === "text"}>
+          {textWindow().map((line) => textLine(line))}
+          {padLines(bodyRows() - textWindow().length)}
+        </Match>
+        <Match when={view().type === "resources"}>
+          {pickerHeader()}
+          {visibleRows().map((row, index) => pickerLine(row, index + top()))}
+          {padLines(bodyRows() - visibleRows().length)}
+        </Match>
+        <Match when={true}>
+          {columnHeader()}
+          <Show
+            when={!loadError() || table()}
+            fallback={sideLine(<span style={{ fg: K9S.orangeRed }}>{pad(" " + (loadError() ?? ""), inner())}</span>)}
+          >
+            {visibleRows().map((row, index) => rowLine(row, index + top()))}
+          </Show>
+          {padLines(bodyRows() - visibleRows().length)}
+        </Match>
+      </Switch>
+      {bottomBorder()}
+      {crumbs()}
+      {flashLine()}
+      <Show when={more()}>{morePopup()}</Show>
+    </box>
+  )
+}
