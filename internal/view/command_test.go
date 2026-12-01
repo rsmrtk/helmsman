@@ -21,13 +21,13 @@ func Test_viewMetaFor(t *testing.T) {
 		"empty": {
 			cmd: "",
 			gvr: client.PodGVR,
-			err: errors.New("`` command not found"),
+			err: errors.New("command not found: "),
 		},
 
 		"toast": {
 			cmd: "v1/pd",
 			gvr: client.PodGVR,
-			err: errors.New("`v1/pd` command not found"),
+			err: errors.New("command not found: v1/pd — did you mean :v1/pods?"),
 		},
 
 		"gvr": {

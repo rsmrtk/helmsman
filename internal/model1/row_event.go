@@ -314,6 +314,10 @@ func (r RowEventSorter) Swap(i, j int) {
 func (r RowEventSorter) Less(i, j int) bool {
 	f1, f2 := r.Events.events[i].Row.Fields, r.Events.events[j].Row.Fields
 	id1, id2 := r.Events.events[i].Row.ID, r.Events.events[j].Row.ID
+	// The synthetic "all" row of the nodes and namespaces lists stays on top whatever the sort column or order.
+	if id1 == "all" || id2 == "all" {
+		return id1 == "all" && id2 != "all"
+	}
 	less := Less(r.IsNumber, r.IsDuration, r.IsCapacity, id1, id2, f1[r.Index], f2[r.Index])
 	if r.Asc {
 		return less

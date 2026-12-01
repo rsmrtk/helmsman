@@ -23,8 +23,8 @@ const (
 
 // groupOrder lists the keys of each group in the order they are shown.
 var groupOrder = [][]string{
-	groupInspect: {"y", "d", "l", "p", "x", "c", "o", "f", "w", "shift-j", "v", "enter"},
-	groupAct:     {"a", "e", "s", "ctrl-d", "ctrl-k", "shift-f", "t", "z", "r", "u"},
+	groupInspect: {"y", "d", "l", "x", "o", "s", "p", "c", "f", "w", "shift-j", "v", "enter"},
+	groupAct:     {"s", "a", "e", "ctrl-d", "ctrl-k", "shift-f", "t", "z", "r", "u"},
 	groupApp:     {"ctrl-f", "ctrl-b", "ctrl-t", "ctrl-z", "ctrl-w", "ctrl-a", "?"},
 }
 
@@ -144,3 +144,44 @@ func groupedTable(digits model.MenuHints, groups []model.MenuHints) (table []mod
 func columnsFor(n int) int {
 	return max((n+maxRows-1)/maxRows, 1)
 }
+
+// featuredKeys are the only keys the header shows next to the namespace numbers; everything else lives behind
+// "<?> more" (the help screen lists every key of the current view).
+var featuredKeys = []string{"y", "d", "l", "x", "o", "s", "p"}
+
+// shortLabels keep the header columns narrow; the help screen still shows the full names.
+var shortLabels = map[string]string{"o": "Node", "p": "Forward", "d": "Describe"}
+
+// MoreKey is the key of the help screen that lists all commands.
+const MoreKey = "?"
+
+// featured trims a view's hints to the short header list plus `<?> more`. A view that has none of the featured keys
+// (help, a dialog, a plain list) keeps its own hints, since there is nothing to curate.
+func featured(hh model.MenuHints) model.MenuHints {
+	var out model.MenuHints
+	found := false
+	for _, h := range hh {
+		if !h.Visible {
+			continue
+		}
+		key := strings.ToLower(h.Mnemonic)
+		switch {
+		case menuRX.MatchString(h.Mnemonic):
+			out = append(out, h)
+		case slices.Contains(featuredKeys, key):
+			if short, ok := shortLabels[key]; ok {
+				h.Description = short
+			}
+			out, found = append(out, h), true
+		}
+	}
+	if !found {
+		return hh
+	}
+	out = append(out, model.MenuHint{Mnemonic: MoreKey, Description: "more", Visible: true})
+
+	return out
+}
+
+// FeaturedKeys are the keys the header advertises.
+func FeaturedKeys() []string { return featuredKeys }

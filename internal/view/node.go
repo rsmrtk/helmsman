@@ -62,7 +62,7 @@ func addAllNodesRow(td *model1.TableData) {
 		return
 	}
 	fields := make(model1.Fields, td.HeaderCount())
-	fields[0] = nodeAll
+	fields[0] = render.AllRowLabel
 	if idx, ok := td.IndexOfHeader("PODS"); ok {
 		total := 0
 		td.RowsRange(func(_ int, re model1.RowEvent) bool {

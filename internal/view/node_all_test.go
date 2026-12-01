@@ -27,7 +27,7 @@ func TestAddAllNodesRow(t *testing.T) {
 	re, ok := td.FindRow(nodeAll)
 	assert.True(t, ok, "the synthetic row must exist")
 	assert.Equal(t, 3, td.RowCount())
-	assert.Equal(t, "all", re.Row.Fields[0])
+	assert.Equal(t, "[all]", re.Row.Fields[0])
 	assert.Equal(t, "33", re.Row.Fields[2], "PODS is the cluster-wide total (13+20)")
 	assert.Empty(t, re.Row.Fields[1], "per-node cells stay blank")
 	assert.Len(t, re.Row.Fields, td.HeaderCount(), "row width must match the header or rendering breaks")

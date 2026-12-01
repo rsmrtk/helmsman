@@ -37,7 +37,7 @@ const (
 	osBetaSelector   = "beta." + osSelector
 	trUpload         = "Upload"
 	trDownload       = "Download"
-	pfIndicator      = "[orange::b]Ⓕ"
+	pfIndicator      = "[orange::b]●"
 	defaultTxRetries = 999
 	magicPrompt      = "Yes Please!"
 )
@@ -344,7 +344,7 @@ func (p *Pod) transferCmd(*tcell.EventKey) *tcell.EventKey {
 
 		fqn := path + ":" + args.CO
 		if err := runK(p.App(), &cliOpts); err != nil {
-			p.App().cowCmd(err.Error())
+			p.App().errorToast(err.Error())
 		} else {
 			p.App().Flash().Infof("%s successful on %s!", op, fqn)
 		}

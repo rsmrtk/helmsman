@@ -37,12 +37,13 @@ var ExitStatus = ""
 const (
 	splashDelay      = 2200 * time.Millisecond
 	clusterRefresh   = 15 * time.Second
-	clusterInfoWidth = 50
+	clusterInfoWidth = 42
 	clusterInfoPad   = 15
 )
 
 // App represents an application view.
 type App struct {
+	lastErr     string
 	version     string
 	headerFlex  *tview.Flex
 	screenWidth int
@@ -258,7 +259,7 @@ func (a *App) contextNames() ([]string, error) {
 }
 
 func (a *App) keyboard(evt *tcell.EventKey) *tcell.EventKey {
-	if k, ok := a.HasAction(ui.AsKey(evt)); ok && !a.Content.IsTopDialog() {
+	if k, ok := a.HasAction(ui.AsKey(evt)); ok && !a.Content.IsTopDialog() && !a.Content.Pages.HasPage(commandsPage) && !a.Content.Pages.HasPage(palettePage) {
 		return k.Action(evt)
 	}
 
@@ -267,9 +268,10 @@ func (a *App) keyboard(evt *tcell.EventKey) *tcell.EventKey {
 
 func (a *App) bindKeys() {
 	a.AddActions(ui.NewKeyActionsFromMap(ui.KeyMap{
+		ui.KeyShiftE:       ui.NewSharedKeyAction("Error details", a.errorDetailsCmd, false),
 		tcell.KeyCtrlE:     ui.NewSharedKeyAction("ToggleHeader", a.toggleHeaderCmd, false),
 		tcell.KeyCtrlG:     ui.NewSharedKeyAction("ToggleCrumbs", a.toggleCrumbsCmd, false),
-		ui.KeyHelp:         ui.NewSharedKeyAction("Help", a.helpCmd, false),
+		ui.KeyHelp:         ui.NewSharedKeyAction("Help", a.moreCmd, false),
 		ui.KeyLeftBracket:  ui.NewSharedKeyAction("Go Back", a.previousCommand, false),
 		ui.KeyRightBracket: ui.NewSharedKeyAction("Go Forward", a.nextCommand, false),
 		ui.KeyDash:         ui.NewSharedKeyAction("Last View", a.lastCommand, false),
@@ -342,16 +344,8 @@ func (a *App) buildHeader() tview.Primitive {
 		return header
 	}
 
+	// Fixed width: long cluster names are shortened in the block instead of widening it.
 	clWidth := clusterInfoWidth
-	if a.Conn() != nil && a.Conn().ConnectionOK() {
-		n, err := a.Conn().Config().CurrentClusterName()
-		if err == nil {
-			size := len(n) + clusterInfoPad
-			if size > clWidth {
-				clWidth = size
-			}
-		}
-	}
 	header.AddItem(a.clusterInfo(), clWidth, 1, false)
 	header.AddItem(a.Menu(), 0, 1, false)
 	if a.showLogo {
@@ -710,6 +704,7 @@ func (a *App) gotoCmd(evt *tcell.EventKey) *tcell.EventKey {
 	return evt
 }
 
+// cowCmd is the `:cow` joke command: the only place the speaking cow still shows. Real errors are toasts.
 func (a *App) cowCmd(msg string) {
 	d := a.Styles.Dialog()
 	dialog.ShowError(&d, a.Content.Pages, msg)
@@ -842,8 +837,7 @@ func (a *App) firstStepAfterCluster() string {
 func (a *App) gotoResource(c, path string, clearStack, pushCmd bool) {
 	err := a.command.run(cmd.NewInterpreter(c), path, clearStack, pushCmd)
 	if err != nil {
-		d := a.Styles.Dialog()
-		dialog.ShowError(&d, a.Content.Pages, err.Error())
+		a.errorToast(err.Error())
 	}
 }
 

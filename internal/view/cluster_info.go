@@ -6,9 +6,11 @@ package view
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/derailed/tcell/v2"
 	"github.com/derailed/tview"
+	runewidth "github.com/mattn/go-runewidth"
 	"github.com/rsmrtk/helmsman/internal/client"
 	"github.com/rsmrtk/helmsman/internal/config"
 	"github.com/rsmrtk/helmsman/internal/model"
@@ -115,13 +117,13 @@ func (c *ClusterInfo) ClusterInfoChanged(prev, curr *model.ClusterMeta) {
 		c.Clear()
 		c.layout()
 
-		context := curr.Context
+		context := shortenValue(curr.Context, clusterValueMax)
 		if ic := ui.ROIndicator(c.app.Config.IsReadOnly(), c.app.Config.K9s.UI.NoIcons); ic != "" {
 			context += " " + ic
 		}
 		row := c.setCell(0, context)
-		row = c.setCell(row, curr.Cluster)
-		row = c.setCell(row, curr.User)
+		row = c.setCell(row, shortenValue(curr.Cluster, clusterValueMax))
+		row = c.setCell(row, shortenValue(curr.User, clusterValueMax))
 		if curr.K9sLatest != "" {
 			row = c.setCell(row, fmt.Sprintf("%s ⚡️[cadetblue::b]%s", curr.K9sVer, curr.K9sLatest))
 		} else {
@@ -201,4 +203,36 @@ func flashMessage(l config.SeverityLevel) string {
 	default:
 		return "OK"
 	}
+}
+
+// clusterValueMax is the widest value the left header block shows; longer ones (an EKS ARN, say) are shortened so the
+// block keeps a fixed width and the key hints beside it never get squeezed.
+const clusterValueMax = 30
+
+// shortenValue keeps what identifies a cluster or user: an ARN becomes the name after "cluster/" (or the last path
+// segment), and anything still wider than max is cut in the middle with an ellipsis. The full value stays in the
+// contexts list.
+func shortenValue(s string, max int) string {
+	if i := strings.LastIndex(s, "cluster/"); i >= 0 && i+len("cluster/") < len(s) {
+		s = s[i+len("cluster/"):]
+	} else if strings.HasPrefix(s, "arn:") {
+		if i := strings.LastIndex(s, "/"); i >= 0 && i+1 < len(s) {
+			s = s[i+1:]
+		}
+	}
+	if runewidth.StringWidth(s) <= max {
+		return s
+	}
+	keep := max - 1
+	head := keep / 2
+	tail := keep - head
+	r := []rune(s)
+	for runewidth.StringWidth(string(r[:head])) > head && head > 0 {
+		head--
+	}
+	for runewidth.StringWidth(string(r[len(r)-tail:])) > tail && tail > 0 {
+		tail--
+	}
+
+	return string(r[:head]) + "…" + string(r[len(r)-tail:])
 }

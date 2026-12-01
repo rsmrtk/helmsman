@@ -334,7 +334,11 @@ func (c *Command) viewMetaFor(p *cmd.Interpreter) (*client.GVR, *MetaViewer, *cm
 	}
 	gvr, ok := c.alias.Resolve(p)
 	if !ok {
-		return client.NoGVR, nil, nil, fmt.Errorf("`%s` command not found", p.Cmd())
+		msg := fmt.Sprintf("command not found: %s", p.Cmd())
+		if hint := didYouMean(p.Cmd(), c.knownCommands()); hint != "" {
+			msg += fmt.Sprintf(" — did you mean :%s?", hint)
+		}
+		return client.NoGVR, nil, nil, errors.New(msg)
 	}
 
 	v := MetaViewer{
@@ -400,4 +404,16 @@ func (c *Command) exec(p *cmd.Interpreter, gvr *client.GVR, comp model.Component
 	slog.Debug("History (exec)", slogs.Stack, strings.Join(c.app.cmdHistory.List(), "|"))
 
 	return
+}
+
+// knownCommands lists what can be typed after `:`: every resource alias plus the built-in commands.
+func (c *Command) knownCommands() []string {
+	known := []string{"quit", "help", "ctx", "ns", "alias", "dir", "pulse", "xray", "popeye", "cow"}
+	if c.alias != nil {
+		for _, names := range c.alias.ShortNames() {
+			known = append(known, names...)
+		}
+	}
+
+	return known
 }

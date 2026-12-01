@@ -98,6 +98,7 @@ func (m *Menu) StackTop(t model.Component) {
 func (m *Menu) HydrateMenu(hh model.MenuHints) {
 	m.Clear()
 	sort.Sort(hh)
+	hh = featured(hh)
 
 	digits, groups := groupHints(hh)
 	table, maxKeys := groupedTable(digits, groups)

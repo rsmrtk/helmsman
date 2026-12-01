@@ -48,7 +48,7 @@ func (c *Container) portForwardIndicator(data *model1.TableData) {
 	}
 	data.RowsRange(func(_ int, re model1.RowEvent) bool {
 		if ff.IsContainerForwarded(c.GetTable().Path, re.Row.ID) {
-			re.Row.Fields[col] = "[orange::b]Ⓕ"
+			re.Row.Fields[col] = "[orange::b]●"
 		}
 		return true
 	})
@@ -88,8 +88,8 @@ func (c *Container) bindKeys(aa *ui.KeyActions) {
 	}
 
 	aa.Bulk(ui.KeyMap{
-		ui.KeyF:      ui.NewKeyAction("Show PortForward", c.showPFCmd, true),
-		ui.KeyShiftF: ui.NewKeyAction("PortForward", c.portFwdCmd, true),
+		ui.KeyF: ui.NewKeyAction("Show PortForward", c.showPFCmd, true),
+		ui.KeyP: ui.NewKeyAction("Port-Forward", c.portFwdCmd, true),
 	})
 }
 

@@ -243,7 +243,7 @@ func executePlugin(r Runner, p *config.Plugin, inputValues dialog.PluginInputVal
 		if errs != nil {
 			if !strings.Contains(errs.Error(), "signal: interrupt") {
 				slog.Error("Plugin command failed", slogs.Error, errs)
-				r.App().cowCmd(errs.Error())
+				r.App().errorToast(errs.Error())
 				return
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"github.com/derailed/tcell/v2"
 	"github.com/rsmrtk/helmsman/internal/client"
 	"github.com/rsmrtk/helmsman/internal/model1"
+	"github.com/rsmrtk/helmsman/internal/render"
 	"github.com/rsmrtk/helmsman/internal/ui"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -102,7 +103,7 @@ func (n *Namespace) decorate(td *model1.TableData) {
 			Kind: model1.EventUnchanged,
 			Row: model1.Row{
 				ID:     client.NamespaceAll,
-				Fields: model1.Fields{client.NamespaceAll, "Active", "", "", ""},
+				Fields: model1.Fields{render.AllRowLabel, "Active", "", "", ""},
 			},
 		},
 		)
