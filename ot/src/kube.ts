@@ -4,13 +4,31 @@ import { kubeNodesTable, kubePodsTable } from "./kube-hm"
 // The cluster side: everything the pages read comes from kubectl, so hm needs nothing but a kubeconfig and kubectl on
 // the PATH. Every function either returns data or throws kubectl's own first stderr line.
 
+// kubectl's stderr is a log line, not a sentence: `E1201 20:07:49.38 421 memcache.go:265] "Unhandled Error" err="couldn't
+// get current server API group list: Get \"https://127.0.0.1:54018/api?timeout=32s\": dial tcp 127.0.0.1:54018: connect:
+// connection refused"`. Say what it means. Unknown failures keep kubectl's own first line, minus the log prefix.
+export function explain(stderr: string, context?: string): string {
+  const text = stderr.trim()
+  const name = context ?? "the current cluster"
+  const addr = /dial tcp ([\d.:a-f\[\]]+?):?\s+(?:connect|i\/o|lookup)/i.exec(text)?.[1] ?? /dial tcp (\S+?):?(?:\s|$)/i.exec(text)?.[1] ?? /Get \\?"https?:\/\/([^\/\\"]+)/.exec(text)?.[1]
+  const where = addr ? ` [${addr}]` : ""
+  if (/connection refused/i.test(text)) return `Cannot reach ${name} — connection refused${where}: the cluster is not running`
+  if (/i\/o timeout|deadline exceeded|timed out|Client\.Timeout/i.test(text)) return `Cannot reach ${name} — timed out${where}: the API server did not answer`
+  if (/no such host|server misbehaving/i.test(text)) return `Cannot reach ${name} — host not found${where}: it may have been deleted, or you are offline`
+  if (/You must be logged in|Unauthorized|provide credentials|token has expired|sso/i.test(text)) return `Not authorized on ${name} — your login expired or is missing`
+  if (/Forbidden/i.test(text)) return `Not allowed on ${name} — ${text.split("\n")[0]!.replace(/^Error from server \(Forbidden\): /, "")}`
+  const line = text.split("\n").find((l) => l.trim() && !/^[EWI]\d{4}\s/.test(l)) ?? text.split("\n")[0] ?? ""
+  const bare = line.replace(/^[EWI]\d{4}\s+[\d:.]+\s+\d+\s+\S+\]\s*/, "").replace(/^"Unhandled Error"\s+err="?/, "").replace(/"$/, "")
+  return bare.trim() || "kubectl failed"
+}
+
 // `context` picks one kubeconfig cluster without touching the user's current context. The `--context=<name>` form
 // keeps a name that starts with "-" from being read as another flag.
 export function kubectl(args: string[], context?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile("kubectl", context ? [`--context=${context}`, ...args] : args, { timeout: 20_000, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error((stderr || error.message).trim().split("\n")[0] || "kubectl failed"))
+        reject(new Error(explain(stderr || error.message, context)))
         return
       }
       resolve(stdout)

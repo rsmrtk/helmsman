@@ -281,7 +281,7 @@ export function App() {
       if (key !== loadKey()) return
       const message = error instanceof Error ? error.message : String(error)
       setLoadError(message)
-      say(message, true)
+      lastError = message
     }
   }
 
@@ -988,6 +988,38 @@ export function App() {
     )
   }
 
+  // A page that could not load says so in the middle of the page, once: what failed, why, and what to do. The same
+  // text is not repeated in the status line.
+  const errorPanel = (): JSX.Element[] => {
+    const raw = loadError() ?? ""
+    const [title, reason = ""] = raw.split(" — ")
+    const hint = /host not found/i.test(raw)
+      ? "Go back and pick another cluster. A removed cluster can be dropped with: kubectl config delete-context <name>"
+      : /refused|timed out|Cannot reach/i.test(raw)
+      ? "Start the cluster, or go back and pick another one."
+      : /not authorized|log in/i.test(raw)
+        ? "Log in again, then press ctrl-r to retry."
+        : "Press ctrl-r to retry, or go back."
+    const middle = (text: string, style: { fg: any; bold?: boolean }) => {
+      const left = Math.max(0, Math.floor((inner() - text.length) / 2))
+      return sideLine(
+        <>
+          <span>{" ".repeat(left)}</span>
+          <span style={style}>{pad(text, inner() - left)}</span>
+        </>,
+      )
+    }
+    const block = [
+      middle("✖  " + title, { fg: K9S.orangeRed, bold: true }),
+      middle("", { fg: K9S.white }),
+      middle(reason, { fg: K9S.white }),
+      middle("", { fg: K9S.white }),
+      middle(hint, { fg: K9S.slate }),
+    ]
+    const above = Math.max(0, Math.floor((bodyRows() + 1 - block.length) / 3))
+    return [...padLines(above), ...block, ...padLines(Math.max(0, bodyRows() + 1 - block.length - above))]
+  }
+
   const emptyLine = (): JSX.Element => sideLine(<span>{" ".repeat(inner())}</span>)
 
   const pickerLine = (row: Row, index: number): JSX.Element => {
@@ -1268,14 +1300,12 @@ export function App() {
           {visibleRows().map((row, index) => pickerLine(row, index + top()))}
           {padLines(bodyRows() - visibleRows().length)}
         </Match>
+        <Match when={loadError() && !table()}>
+          {errorPanel()}
+        </Match>
         <Match when={true}>
           {columnHeader()}
-          <Show
-            when={!loadError() || table()}
-            fallback={sideLine(<span style={{ fg: K9S.orangeRed }}>{pad(" " + (loadError() ?? ""), inner())}</span>)}
-          >
-            {visibleRows().map((row, index) => rowLine(row, index + top()))}
-          </Show>
+          {visibleRows().map((row, index) => rowLine(row, index + top()))}
           {padLines(bodyRows() - visibleRows().length)}
         </Match>
       </Switch>
