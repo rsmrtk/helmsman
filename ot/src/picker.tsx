@@ -17,7 +17,7 @@ export type PickerItem<T> = {
   current?: boolean
 }
 
-function subsequence(query: string, text: string): boolean {
+function _unused_subsequence(query: string, text: string): boolean {
   let at = 0
   for (const ch of query) {
     at = text.indexOf(ch, at)
@@ -34,6 +34,8 @@ export function Picker<T>(props: {
   footer?: JSX.Element
   onSelect: (item: PickerItem<T>) => void
   onClose: () => void
+  /** Enter with text nothing matches, or text with arguments: hand the raw query back */
+  onRaw?: (query: string) => void
   /** called as the highlight moves (a live preview) */
   onMove?: (item: PickerItem<T>) => void
 }) {
@@ -42,10 +44,25 @@ export function Picker<T>(props: {
   const [index, setIndex] = createSignal(Math.max(0, props.items.findIndex((item) => item.current)))
   let scroll: ScrollBoxRenderable | undefined
 
+  // Typing narrows to what contains the text (the title, or the key / alias shown on the right), best matches first:
+  // starts-with, then word starts, then anywhere. The group headings drop away while searching.
   const filtered = createMemo(() => {
-    const q = query().toLowerCase()
+    const q = query().toLowerCase().replace(/^:/, "")
     if (!q) return props.items
-    return props.items.filter((item) => subsequence(q, `${item.title} ${item.footer ?? ""} ${item.category ?? ""}`.toLowerCase()))
+    const rank = (item: PickerItem<T>) => {
+      const title = item.title.toLowerCase()
+      const key = (item.footer ?? "").toLowerCase().replace(/^:/, "")
+      if (key === q || title === q) return 0
+      if (title.startsWith(q) || key.startsWith(q)) return 1
+      if (title.split(/[\s-]+/).some((word) => word.startsWith(q))) return 2
+      if (title.includes(q) || key.includes(q)) return 3
+      return 99
+    }
+    return props.items
+      .map((item) => ({ item: { ...item, category: undefined }, score: rank(item) }))
+      .filter((entry) => entry.score < 99)
+      .sort((a, b) => a.score - b.score)
+      .map((entry) => entry.item)
   })
   const move = (next: number) => {
     const at = Math.max(0, Math.min(next, filtered().length - 1))
@@ -66,7 +83,9 @@ export function Picker<T>(props: {
     evt.stopPropagation()
     if (evt.name === "escape") return props.onClose()
     if (evt.name === "return") {
+      const q = query().trim()
       const item = filtered()[index()]
+      if (props.onRaw && q && (!item || /\s/.test(q))) return props.onRaw(q)
       return item && props.onSelect(item)
     }
     if (evt.name === "down" || (evt.ctrl && evt.name === "n") || (evt.name === "tab" && !evt.shift)) return move(index() + 1)

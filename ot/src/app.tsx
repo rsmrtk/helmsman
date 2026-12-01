@@ -14,7 +14,6 @@ import {
   frameTitleLength,
   headerLine as chromeHeaderLine,
   pad,
-  promptBox as chromePromptBox,
   sideLine as chromeSideLine,
   topBorder as chromeTopBorder,
   type Flash,
@@ -27,6 +26,7 @@ import {
   CLUSTER_SCOPED,
   K9S,
   NAMESPACED_KINDS,
+  KINDS,
   defaultSort,
   filterRows,
   DROP_ORDER,
@@ -120,7 +120,7 @@ export function App() {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | undefined>()
   const say = (message: string, error = false) => {
     if (flashTimer) clearTimeout(flashTimer)
     if (error) {
@@ -344,7 +344,7 @@ export function App() {
   // Views without a column header (text, help) get that one line back.
   const bodyRows = () => {
     const v = view().type
-    const base = dimensions().height - 12 - (prompt() ? 3 : 0)
+    const base = dimensions().height - 12
     return Math.max(1, v === "text" || v === "help" ? base + 1 : base)
   }
 
@@ -706,7 +706,7 @@ export function App() {
 
     if (evt.ctrl && name === "c") return dialog.clear()
     if (evt.ctrl && name === "t") return say(`Theme ${nextTheme()}`)
-    if (seq === ":") return setPrompt({ kind: ":", value: "" })
+    if (seq === ":") return setPicker("command")
     if (seq === "/" && (v.type === "table" || v.type === "containers" || v.type === "text")) return setPrompt({ kind: "/", value: v.filter })
     if (seq === "E" && lastError) return openText("error", "error", async () => lastError)
     if (seq === "?") return setPicker("commands")
@@ -831,11 +831,14 @@ export function App() {
 
   // What the frame says about the screen: `pods(all)[13]` for a table, the
   // path for logs/yaml, plain "Help".
+  // While you type a filter the title shows it with a cursor; once kept, it stays as plain text.
+  const filterShown = (kept: string) => (prompt()?.kind === "/" ? prompt()!.value + "▏" : kept)
+
   const titleParts = () => {
     const v = view()
     if (v.type === "resources") return { name: "resources", scope: effNs(), count: pickerRows().length }
-    if (v.type === "table") return { name: v.kind, scope: CLUSTER_SCOPED.has(v.kind) ? "all" : effNs(), count: rows().length, filter: v.filter }
-    if (v.type === "containers") return { name: "containers", scope: `${v.ns}/${v.pod}`, count: rows().length, filter: v.filter }
+    if (v.type === "table") return { name: v.kind, scope: CLUSTER_SCOPED.has(v.kind) ? "all" : effNs(), count: rows().length, filter: filterShown(v.filter) }
+    if (v.type === "containers") return { name: "containers", scope: `${v.ns}/${v.pod}`, count: rows().length, filter: filterShown(v.filter) }
     return undefined
   }
 
@@ -1098,6 +1101,39 @@ export function App() {
       }}
     />
   )
+  // `:` — every place hm can go, searchable. Free text still works: a name nothing matches (a CRD) or anything with
+  // arguments (`ctx prod-sim`, `theme ayu`) is run as typed, like k9s.
+  const commandItemsList = (): PickerItem<string>[] => {
+    const cluster = ["contexts", "nodes", "namespaces"]
+    const kinds = KINDS.map((k) => ({ title: k.title, footer: ":" + k.aliases[0], value: k.aliases[0]!, category: cluster.includes(k.kind) ? "Cluster" : "Resources" }))
+    const clusterItems = [
+      { title: "Clusters (contexts)", footer: ":ctx", value: "ctx", category: "Cluster" },
+      ...kinds.filter((k) => k.category === "Cluster"),
+    ]
+    const app: PickerItem<string>[] = [
+      { title: "Themes", footer: ":theme", value: "theme", category: "App" },
+      { title: "All keys", footer: "?", value: "help", category: "App" },
+      { title: "Quit", footer: ":q", value: "q", category: "App" },
+    ]
+    return [...clusterItems, ...kinds.filter((k) => k.category === "Resources"), ...app]
+  }
+  const commandPalette = (): JSX.Element => (
+    <Picker
+      title="Go to"
+      placeholder="Type a resource, a cluster, or a command"
+      items={commandItemsList()}
+      onClose={() => setPicker(undefined)}
+      onRaw={(query) => {
+        setPicker(undefined)
+        queueMicrotask(() => runCommand(query))
+      }}
+      onSelect={(item) => {
+        setPicker(undefined)
+        queueMicrotask(() => runCommand(item.value))
+      }}
+    />
+  )
+
   // Enter on a pod: what do you want to do with it? The same pop-up as `?`, but for this one row.
   const actionItems = (): PickerItem<string>[] => [
     { title: "Describe", footer: "d", value: "<d>" },
@@ -1182,11 +1218,6 @@ export function App() {
     return out
   }
 
-  const promptBox = (): JSX.Element => {
-    const p = prompt()!
-    return chromePromptBox({ width: W(), prompt: p, hint: p.kind === ":" ? suggest(p.value) : "" })
-  }
-
   const visibleRows = createMemo(() => {
     const v = view()
     const start = top()
@@ -1221,7 +1252,6 @@ export function App() {
       onMouseScroll={wheel}
     >
       {Array.from({ length: HEADER_ROWS }, (_, index) => headerLine(index))}
-      <Show when={prompt()}>{promptBox()}</Show>
       <box flexDirection="column" paddingLeft={1} paddingRight={1}>
       {topBorder()}
       <Switch>
@@ -1256,6 +1286,7 @@ export function App() {
       <Show when={picker() === "commands"}>{commandsPicker()}</Show>
       <Show when={picker() === "themes"}>{themesPicker()}</Show>
       <Show when={picker() === "actions"}>{actionsPicker()}</Show>
+      <Show when={picker() === "command"}>{commandPalette()}</Show>
     </box>
   )
 }
