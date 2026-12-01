@@ -157,19 +157,37 @@ export function frameTitleLength(input: { name: string; scope: string; count: nu
   return input.name.length + 2 + input.scope.length + 2 + String(input.count).length + (input.filter ? input.filter.length + 3 : 0)
 }
 
+// The command / filter line: a slim rounded bar inset from the edges. Half-block rows above and below make the ends
+// look rounded and keep it short; a chip names the mode, the suggestion is ghosted after what you typed, and the
+// keys that matter sit at the right.
 export function promptBox(input: { width: number; prompt: Prompt; hint: string }): JSX.Element {
-  const inner = input.width - 2
+  const margin = 2
+  const width = Math.max(10, input.width - margin * 2)
   const color = input.prompt.kind === ":" ? K9S.aqua : K9S.sea
+  const chip = input.prompt.kind === ":" ? " command " : " filter "
+  const right = input.prompt.kind === ":" ? "enter run   tab complete   esc cancel " : "enter keep   esc clear "
+  const used = 1 + chip.length + 2 + input.prompt.value.length + input.hint.length
+  const gap = Math.max(1, width - used - right.length)
+  const edge = (glyph: string) => (
+    <text wrapMode="none">
+      <span>{" ".repeat(margin)}</span>
+      <span style={{ fg: K9S.raised, bg: K9S.bg }}>{glyph.repeat(width)}</span>
+    </text>
+  )
   return (
     <box flexDirection="column" height={3}>
-      <text wrapMode="none" bg={K9S.raised}>{" ".repeat(input.width)}</text>
-      <text wrapMode="none" bg={K9S.raised}>
-        <span style={{ fg: color, bold: true }}>{input.prompt.kind === ":" ? "  ❯ " : "  ⌕ "}</span>
-        <span style={{ fg: K9S.white, bold: true }}>{input.prompt.value}</span>
-        <span style={{ fg: K9S.slate }}>{input.hint}</span>
-        <span>{" ".repeat(Math.max(0, inner - 2 - input.prompt.value.length - input.hint.length))}</span>
+      {edge("▄")}
+      <text wrapMode="none">
+        <span>{" ".repeat(margin)}</span>
+        <span style={{ bg: K9S.raised }}> </span>
+        <span style={{ fg: K9S.black, bg: color, bold: true }}>{chip}</span>
+        <span style={{ bg: K9S.raised }}>{"  "}</span>
+        <span style={{ fg: K9S.white, bg: K9S.raised, bold: true }}>{input.prompt.value}</span>
+        <span style={{ fg: K9S.slate, bg: K9S.raised }}>{input.hint}</span>
+        <span style={{ bg: K9S.raised }}>{" ".repeat(gap)}</span>
+        <span style={{ fg: K9S.slate, bg: K9S.raised }}>{right.slice(0, Math.max(0, width - used - 1))}</span>
       </text>
-      <text wrapMode="none" bg={K9S.raised}>{" ".repeat(input.width)}</text>
+      {edge("▀")}
     </box>
   )
 }
