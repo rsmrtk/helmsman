@@ -289,3 +289,13 @@ export function shortenValue(value: string, max = 30): string {
   const head = Math.floor(keep / 2)
   return text.slice(0, head) + "…" + text.slice(text.length - (keep - head))
 }
+
+// Status as a filled chip: the colour a STATUS cell is painted with, and whether the row is healthy. Healthy rows keep
+// quiet text; only a row that needs attention is coloured all through.
+export function statusLook(table: Table, row: Row): { color: RGBA; healthy: boolean } {
+  const status = row.cells[table.columns.indexOf("STATUS")] ?? ""
+  const color = rowColor(table, row)
+  const healthy = color === K9S.sky
+  if (healthy) return { color: K9S.navajo, healthy: true }
+  return { color, healthy: false }
+}
