@@ -11,8 +11,8 @@ import { tint, type Theme } from "./theme"
 const MAP = {
   black: (t: Theme) => t.selectedListItemText, // text on a filled highlight (the cursor)
   bg: (t: Theme) => t.background, // the screen
-  panel: (t: Theme) => tint(t.background, t.text, 0.045), // the table card, a step lighter than the screen
-  raised: (t: Theme) => tint(tint(t.background, t.text, 0.045), t.primary, 0.2), // the cursor band: the card tinted with the accent
+  panel: (t: Theme) => t.background, // the table sits straight on the screen: one background everywhere, no card
+  raised: (t: Theme) => tint(t.background, t.text, 0.06), // a slightly lifted surface (the command prompt)
   white: (t: Theme) => t.text, // values, column names
   orange: (t: Theme) => t.accent, // header labels, logo, current crumb
   orangeRed: (t: Theme) => t.error, // error rows, error flash
