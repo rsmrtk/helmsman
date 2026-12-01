@@ -9,8 +9,10 @@ import { RGBA } from "@opentui/core"
 import { tint, type Theme } from "./theme"
 
 const MAP = {
-  black: (t: Theme) => t.background, // text on a light background (cursor, crumbs)
+  black: (t: Theme) => t.selectedListItemText, // text on a filled highlight (the cursor)
   bg: (t: Theme) => t.background, // the screen
+  panel: (t: Theme) => tint(t.background, t.text, 0.045), // the table card, a step lighter than the screen
+  raised: (t: Theme) => tint(tint(t.background, t.text, 0.045), t.primary, 0.2), // the cursor band: the card tinted with the accent
   white: (t: Theme) => t.text, // values, column names
   orange: (t: Theme) => t.accent, // header labels, logo, current crumb
   orangeRed: (t: Theme) => t.error, // error rows, error flash
@@ -25,30 +27,16 @@ const MAP = {
   navajo: (t: Theme) => t.success, // flash line
   slate: (t: Theme) => t.textMuted, // completed / empty
   purple: (t: Theme) => t.accent, // terminating
-  logoShadow: (t: Theme) => tint(t.accent, t.background, 0.45), // the darker strokes of the HM logo
+  border: (t: Theme) => t.border,
+  logoShadow: (t: Theme) => tint(t.accent, t.background, 0.45), // the darker strokes of the logo
 }
 
 export type K9sColor = keyof typeof MAP
 
-// Fallback until a screen binds the theme (tests, first frame): the original palette.
-const FALLBACK: Record<K9sColor, RGBA> = Object.fromEntries(
-  Object.entries({
-    black: "#0d1017", bg: "#0d1017", white: "#cdd6f4", orange: "#cba6f7", orangeRed: "#f38ba8", darkOrange: "#f9e2af",
-    dodger: "#74a8fc", sky: "#89b4fa", aqua: "#b4befe", fuchsia: "#d0a9f5", papaya: "#e0def4", cadet: "#a5b4fc",
-    sea: "#cba6f7", navajo: "#b4befe", slate: "#6c7086", purple: "#b4a0e5", logoShadow: "#7a5fa8",
-  }).map(([name, hex]) => [name, RGBA.fromHex(hex)]),
-) as Record<K9sColor, RGBA>
-
-let source: Theme | undefined
-
-// Called by each screen with the theme proxy. The proxy is reactive, so a
-// colour read inside JSX re-renders when the theme changes.
-export function bindK9sTheme(theme: Theme) {
-  source = theme
-}
+import { theme } from "./theme"
 
 export const K9S = new Proxy({} as Record<K9sColor, RGBA>, {
-  get: (_target, name: string) => (source ? MAP[name as K9sColor]?.(source) : FALLBACK[name as K9sColor]),
+  get: (_target, name: string) => MAP[name as K9sColor]?.(theme),
 })
 
 export type KindDef = {

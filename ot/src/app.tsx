@@ -20,10 +20,11 @@ import {
   type Flash,
   type Hotkey,
 } from "./chrome"
+import { Picker, type PickerItem } from "./picker"
+import { THEME_NAMES, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
 import {
   CLUSTER_SCOPED,
-  bindK9sTheme,
   K9S,
   NAMESPACED_KINDS,
   defaultSort,
@@ -74,7 +75,6 @@ type View =
   | { type: "help" }
 
 export function App() {
-  bindK9sTheme(useTheme().theme)
   const dialog = useDialog()
   const toast = useToast()
   const renderer = useRenderer()
@@ -119,8 +119,8 @@ export function App() {
   // An error is one line in the flash bar so the table stays visible; when there is more to read (kubectl stderr),
   // Shift-E opens the whole text.
   let lastError = ""
-  // The `<?> more` pop-up: every command of the page in a searchable list over the table.
-  const [more, setMore] = createSignal<{ query: string; index: number } | undefined>()
+  // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
+  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | undefined>()
   const say = (message: string, error = false) => {
     if (flashTimer) clearTimeout(flashTimer)
     if (error) {
@@ -460,6 +460,12 @@ export function App() {
     runKubectl(["delete", kind, row.name, ...(forNs ? ["-n", forNs] : [])], `Deleted ${row.name}`)
   }
 
+  const diagnose = (row: Row) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Select a pod in a namespace first.", true)
+    openText("diagnose", `diagnose(${forNs}/${row.name})`, () => sdk.client.experimental.kube.diagnose({ namespace: forNs, pod: row.name, ...withCluster() }).then((r) => r.data?.text ?? String((r.error as any)?.message ?? "")))
+  }
+
   const podShell = (row: Row, mode: "shell" | "attach" | "forward") => {
     const forNs = rowNs(row)
     if (!forNs) return say("Select a pod in a namespace first.", true)
@@ -552,9 +558,8 @@ export function App() {
       return push({ type: "table", kind: "namespaces", filter: "" })
     }
     if (v.kind === "pods") {
-      const forNs = rowNs(row)
-      if (!forNs) return
-      return push({ type: "containers", ns: forNs, pod: row.name, filter: "" })
+      if (!rowNs(row)) return
+      return setPicker("actions")
     }
     if (def.hasPods) return push({ type: "table", kind: "pods", ns: rowNs(row) ?? "all", prefix: row.name, owner: row.name, filter: "" })
     if (v.kind === "events") return
@@ -578,7 +583,11 @@ export function App() {
     if (!head) return
     const word = head.toLowerCase()
     if (["q", "quit", "q!", "exit"].includes(word)) return dialog.clear()
-    if (["help", "?"].includes(word)) return setMore({ query: "", index: 0 })
+    if (["help", "?"].includes(word)) return setPicker("commands")
+    if (["themes", "theme"].includes(word)) {
+      if (rest[0] && setTheme(rest[0])) return say(`Theme ${rest[0]}`)
+      return setPicker("themes")
+    }
     if (["alias", "aliases", "a"].includes(word)) return push({ type: "resources" })
     if (["xray", "pulse", "popeye", "pf", "portforward", "pu", "dir"].includes(word))
       return say(`:${word} is not available in nami's /k8s browser.`, true)
@@ -632,14 +641,15 @@ export function App() {
   // binding closes everything and would win otherwise. Esc steps back one
   // level — first dropping a filter or the prompt, like k9s.
   const onEscape = () => {
-          if (more()) return setMore(undefined)
+          if (picker()) return setPicker(undefined)
           if (prompt()) return setPrompt(undefined)
           const v = view()
           if ((v.type === "table" || v.type === "containers" || v.type === "text") && v.filter) return patchView({ filter: "" })
           back()
   }
 
-  useKeyboard((evt) => {
+  const handleKey = (evt: { name?: string; sequence?: string; ctrl?: boolean; shift?: boolean; meta?: boolean; preventDefault(): void; stopPropagation(): void }) => {
+    if (picker()) return
     if (evt.name === "escape") {
       evt.preventDefault()
       evt.stopPropagation()
@@ -649,19 +659,7 @@ export function App() {
       evt.preventDefault()
       evt.stopPropagation()
     }
-    const m = more()
-    if (m) {
-      handled()
-      const count = moreItems().length
-      if (evt.name === "escape" || evt.name === "return") return setMore(undefined)
-      if (evt.name === "down" || (evt.ctrl && evt.name === "n") || evt.name === "tab") return setMore({ ...m, index: Math.min(m.index + 1, Math.max(0, count - 1)) })
-      if (evt.name === "up" || (evt.ctrl && evt.name === "k") || (evt.shift && evt.name === "tab")) return setMore({ ...m, index: Math.max(0, m.index - 1) })
-      if (evt.name === "backspace") return setMore({ query: m.query.slice(0, -1), index: 0 })
-      if (evt.ctrl && evt.name === "u") return setMore({ query: "", index: 0 })
-      const typed = evt.sequence
-      if (!evt.ctrl && !evt.meta && typed && typed.length === 1 && typed >= " ") setMore({ query: m.query + typed, index: 0 })
-      return
-    }
+    if (picker()) return
     const p = prompt()
     if (p) {
       handled()
@@ -703,10 +701,11 @@ export function App() {
     const seq = evt.sequence
 
     if (evt.ctrl && name === "c") return dialog.clear()
+    if (evt.ctrl && name === "t") return say(`Theme ${nextTheme()}`)
     if (seq === ":") return setPrompt({ kind: ":", value: "" })
     if (seq === "/" && (v.type === "table" || v.type === "containers" || v.type === "text")) return setPrompt({ kind: "/", value: v.filter })
     if (seq === "E" && lastError) return openText("error", "error", async () => lastError)
-    if (seq === "?") return setMore({ query: "", index: 0 })
+    if (seq === "?") return setPicker("commands")
     if (evt.ctrl && name === "a") return push({ type: "resources" })
     if (evt.ctrl && name === "r") return void fetchTable(v, loadKey())
     if (name === "q" && !evt.ctrl) return back()
@@ -746,6 +745,7 @@ export function App() {
       if (seq === "y" && row) return yaml(v.kind, row)
       if (seq === "l" && row && v.kind === "pods") return void podLogs(row, false)
       if (seq === "L" && row && v.kind === "pods") return void podLogs(row, true)
+      if (seq === "x" && row && v.kind === "pods") return diagnose(row)
       if (seq === "u" && row && v.kind === "namespaces") return useNamespace(row.name)
       if (seq === "o" && row && v.kind === "pods") {
         const at = table()?.columns.indexOf("NODE") ?? -1
@@ -775,7 +775,8 @@ export function App() {
     }
     if (v.type === "text" && seq === "c") return copy(lines().join("\n"), "Output")
     if (v.type === "text" && seq === " ") return move(bodyRows())
-  })
+  }
+  useKeyboard(handleKey)
 
   // ---------------------------------------------------------------- menu
 
@@ -803,14 +804,14 @@ export function App() {
 
   const bold = TextAttributes.BOLD
   const W = () => dimensions().width
-  const inner = () => W() - 2
+  const CW = () => W() - 2 // the table card: one column of margin on each side
+  const inner = () => CW() - 2
 
   const headerLine = (index: number): JSX.Element => {
     const i = info()
     return chromeHeaderLine({
       index,
       width: W(),
-      menu: menu(),
       numbers: favorites(),
       labels: [
         ["Context:", `${i?.context ?? "…"} [RO]`],
@@ -858,9 +859,9 @@ export function App() {
 
   const frameColor = () => (prompt() ? K9S.dodger : K9S.sky)
 
-  const topBorder = (): JSX.Element => chromeTopBorder({ width: W(), color: frameColor(), title: frameTitle(), titleLength: titleLength() })
+  const topBorder = (): JSX.Element => chromeTopBorder({ width: CW(), color: frameColor(), title: frameTitle(), titleLength: titleLength() })
 
-  const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: W(), color: frameColor() })
+  const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: CW(), color: frameColor() })
 
   // Column layout for the current table: widest cell per column, squeezed
   // from the widest down until the line fits inside the frame.
@@ -916,8 +917,8 @@ export function App() {
     const s = sort()
     if (!t || !widths) return <text> </text>
     return (
-      <text wrapMode="none">
-        <span style={{ fg: frameColor(), bold: true }}>│</span>
+      <text wrapMode="none" bg={K9S.panel}>
+        <span> </span>
         <span> </span>
         {t.columns.map((column, index) => {
           if (widths[index] === 0) return ""
@@ -928,14 +929,14 @@ export function App() {
           return (
             <>
               <span>{right ? " ".repeat(Math.max(0, room - 1)) : ""}</span>
-              <span style={{ fg: active ? K9S.sky : K9S.white }}>{column}</span>
-              <span style={{ fg: K9S.aqua, bold: true }}>{arrow}</span>
+              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true, bg: K9S.panel }}>{column}</span>
+              <span style={{ fg: K9S.aqua, bold: true, bg: K9S.panel }}>{arrow}</span>
               <span>{right ? " " : " ".repeat(Math.max(0, room))}</span>
             </>
           )
         })}
-        <span>{" ".repeat(Math.max(0, inner() - 1 - widths.reduce((a, b) => a + b, 0)))}</span>
-        <span style={{ fg: frameColor(), bold: true }}>│</span>
+        <span style={{ bg: K9S.panel }}>{" ".repeat(Math.max(0, inner() - 1 - widths.reduce((a, b) => a + b, 0)))}</span>
+        <span style={{ bg: K9S.panel }}> </span>
       </text>
     )
   }
@@ -946,16 +947,25 @@ export function App() {
     const t = table()!
     const widths = layout()!
     const active = index === selected()
-    const color = active ? K9S.black : rowColor(t, row)
-    const bg = active ? K9S.sky : undefined
+    // The cursor is a raised band with a bar in front, not a solid block: the row keeps its status colour.
+    const color = active ? K9S.white : rowColor(t, row)
+    const bg = active ? K9S.raised : K9S.panel
     const used = widths.reduce((a, b) => a + b, 0)
     return (
-      <text wrapMode="none">
-        <span style={{ fg: frameColor(), bold: true }}>│</span>
+      <text
+        wrapMode="none"
+        bg={K9S.panel}
+        onMouseMove={() => selected() !== index && setSelected(index)}
+        onMouseUp={() => {
+          setSelected(index)
+          enter()
+        }}
+      >
+        <span style={{ fg: K9S.sky, bold: true }}>{active ? "▌" : " "}</span>
         <span style={{ fg: color, bg, bold: active }}>
           {" " + t.columns.map((column, c) => (widths[c] === 0 ? "" : isRightAligned(column) ? pad(row.cells[c] ?? "", widths[c]! - 1, true) + " " : pad(row.cells[c] ?? "", widths[c]!))).join("").slice(0, Math.max(0, inner() - 1)) + " ".repeat(Math.max(0, inner() - 1 - used))}
         </span>
-        <span style={{ fg: frameColor(), bold: true }}>│</span>
+        <span style={{ bg: K9S.panel }}> </span>
       </text>
     )
   }
@@ -966,9 +976,9 @@ export function App() {
     const active = index === selected()
     const count = Number(row.cells[2])
     // Empty kinds are grey, kinds that have objects are k9s blue.
-    const color = active ? K9S.black : count > 0 ? K9S.sky : K9S.slate
+    const color = active ? K9S.white : count > 0 ? K9S.sky : K9S.slate
     const text = " " + pad(row.cells[0]!, 28) + pad(row.cells[1]!, 10) + pad(String(count), 8, true)
-    return sideLine(<span style={{ fg: color, bg: active ? K9S.sky : undefined, bold: active }}>{pad(text, inner())}</span>)
+    return sideLine(<span style={{ fg: color, bg: active ? K9S.raised : undefined, bold: active }}>{pad(text, inner())}</span>)
   }
 
   const pickerHeader = (): JSX.Element =>
@@ -1015,6 +1025,7 @@ export function App() {
       "<ctrl-z>   Problems only",
       "<u>        Use namespace",
       "<ctrl-r>   Refresh",
+      "<ctrl-t>   Next theme (:themes to pick)",
       "<shift-a>  Sort Age",
       "<shift-n>  Sort Name",
       "<shift-p>  Sort Namespace",
@@ -1037,66 +1048,93 @@ export function App() {
     return [resource, general, navigation]
   }
 
-  const moreItems = createMemo(() => {
-    const query = (more()?.query ?? "").toLowerCase()
-    const all = helpColumns().flat().map((line) => {
-      const hit = /^(<[^>]*>)\s+(.*)$/.exec(line)
-      return { key: hit?.[1] ?? "", desc: hit?.[2] ?? line }
-    })
-    const sorted = all.sort((a, b) => a.desc.localeCompare(b.desc))
-    if (!query) return sorted
-    const subsequence = (text: string) => {
-      let at = 0
-      for (const ch of query) {
-        at = text.indexOf(ch, at)
-        if (at < 0) return false
-        at++
-      }
-      return true
-    }
-    return sorted.filter((item) => subsequence(`${item.key} ${item.desc}`.toLowerCase()))
+  // `?` : every command of the page, grouped, each with the key that does it. Choosing one runs it, so the list is also
+  // a way to use hm without remembering keys.
+  const keyEvent = (label: string) => {
+    const inner = label.replace(/^<|>$/g, "")
+    if (/[\s:/]/.test(inner) && inner !== "/") return undefined
+    const parts = inner.split("-")
+    const base = parts.at(-1)!
+    const ctrl = parts.includes("ctrl")
+    const shift = parts.includes("shift")
+    const name = base === "enter" ? "return" : base === "esc" ? "escape" : base
+    const sequence = ctrl ? String.fromCharCode(base.charCodeAt(0) & 31) : shift && base.length === 1 ? base.toUpperCase() : base === "enter" ? "\r" : base
+    return { name, sequence, ctrl, shift, meta: false, preventDefault() {}, stopPropagation() {} }
+  }
+  const commandItems = createMemo<PickerItem<string>[]>(() => {
+    const sections: [string, string[]][] = [["Resource", helpColumns()[0]!], ["General", helpColumns()[1]!], ["Navigation", helpColumns()[2]!]]
+    return sections.flatMap(([category, lines]) =>
+      lines.map((line) => {
+        const hit = /^(<[^>]*>)\s+(.*)$/.exec(line)
+        return { title: hit?.[2] ?? line, footer: hit?.[1] ?? "", category, value: hit?.[1] ?? "" }
+      }),
+    )
   })
-
-  const morePopup = (): JSX.Element => {
-    const width = Math.min(58, W() - 4)
-    const items = moreItems()
-    const rowsShown = Math.max(1, Math.min(10, items.length, dimensions().height - HEADER_ROWS - 8))
-    const index = Math.min(more()?.index ?? 0, Math.max(0, items.length - 1))
-    const start = Math.max(0, Math.min(index - Math.floor(rowsShown / 2), items.length - rowsShown))
-    const keyWidth = 12
+  const commandsPicker = (): JSX.Element => (
+    <Picker
+      title="Commands"
+      placeholder="Search a command or a key"
+      items={commandItems()}
+      onClose={() => setPicker(undefined)}
+      onSelect={(item) => {
+        setPicker(undefined)
+        const evt = keyEvent(item.value)
+        if (evt) queueMicrotask(() => handleKey(evt))
+      }}
+    />
+  )
+  // Enter on a pod: what do you want to do with it? The same pop-up as `?`, but for this one row.
+  const actionItems = (): PickerItem<string>[] => [
+    { title: "Describe", footer: "d", value: "<d>" },
+    { title: "Logs", footer: "l", value: "<l>" },
+    { title: "Previous logs", footer: "shift-l", value: "<shift-l>" },
+    { title: "Diagnose: why is it unhealthy", footer: "x", value: "<x>" },
+    { title: "YAML", footer: "y", value: "<y>" },
+    { title: "Containers", value: "containers" },
+    { title: "Shell", footer: "s", value: "<s>" },
+    { title: "Attach", footer: "a", value: "<a>" },
+    { title: "Port-forward", footer: "p", value: "<p>" },
+    { title: "Show node", footer: "o", value: "<o>" },
+    { title: "Delete", footer: "ctrl-d", value: "<ctrl-d>" },
+  ]
+  const actionsPicker = (): JSX.Element => {
+    const row = currentRow()
     return (
-      <box
-        position="absolute"
-        zIndex={100}
-        left={Math.floor((W() - width) / 2)}
-        top={HEADER_ROWS + 1}
-        width={width}
-        height={rowsShown + 4}
-        flexDirection="column"
-        backgroundColor={K9S.bg}
-        border
-        borderStyle="single"
-        borderColor={K9S.aqua}
-        title=" Commands "
-        titleAlignment="center"
-      >
-        <text wrapMode="none">
-          <span style={{ fg: K9S.aqua }}>{" ⌕ "}</span>
-          <span style={{ fg: K9S.white }}>{(more()?.query ?? "") + "▏"}</span>
-        </text>
-        {items.slice(start, start + rowsShown).map((item, offset) => {
-          const selected = start + offset === index
-          return (
-            <text wrapMode="none">
-              <span style={{ fg: selected ? K9S.bg : K9S.dodger, bg: selected ? K9S.dodger : undefined, bold: true }}>{" " + pad(item.key, keyWidth)}</span>
-              <span style={{ fg: selected ? K9S.bg : K9S.white, bg: selected ? K9S.dodger : undefined }}>{pad(item.desc, width - keyWidth - 5)}</span>
-            </text>
-          )
-        })}
-        <text wrapMode="none">
-          <span style={{ fg: K9S.dodger }}>{pad("  ↑↓ choose  ·  Esc close", width - 2)}</span>
-        </text>
-      </box>
+      <Picker
+        title={row?.name ?? "Pod"}
+        placeholder="Search an action"
+        items={actionItems()}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          if (item.value === "containers") {
+            const forNs = row && rowNs(row)
+            return row && forNs ? push({ type: "containers", ns: forNs, pod: row.name, filter: "" }) : undefined
+          }
+          const evt = keyEvent(item.value)
+          if (evt) queueMicrotask(() => handleKey(evt))
+        }}
+      />
+    )
+  }
+  const themesPicker = (): JSX.Element => {
+    const before = themeName()
+    return (
+      <Picker
+        title="Themes"
+        placeholder="Search a theme"
+        items={THEME_NAMES.map((name) => ({ title: name, value: name, current: name === before }))}
+        onMove={(item) => void setTheme(item.value)}
+        onClose={() => {
+          setTheme(before)
+          setPicker(undefined)
+        }}
+        onSelect={(item) => {
+          setTheme(item.value)
+          setPicker(undefined)
+          say(`Theme ${item.value}`)
+        }}
+      />
     )
   }
 
@@ -1169,6 +1207,7 @@ export function App() {
     >
       {Array.from({ length: HEADER_ROWS }, (_, index) => headerLine(index))}
       <Show when={prompt()}>{promptBox()}</Show>
+      <box flexDirection="column" paddingLeft={1} paddingRight={1}>
       {topBorder()}
       <Switch>
         <Match when={view().type === "help"}>
@@ -1196,9 +1235,12 @@ export function App() {
         </Match>
       </Switch>
       {bottomBorder()}
+      </box>
       {crumbs()}
       {flashLine()}
-      <Show when={more()}>{morePopup()}</Show>
+      <Show when={picker() === "commands"}>{commandsPicker()}</Show>
+      <Show when={picker() === "themes"}>{themesPicker()}</Show>
+      <Show when={picker() === "actions"}>{actionsPicker()}</Show>
     </box>
   )
 }

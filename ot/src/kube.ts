@@ -169,6 +169,7 @@ export const kube = {
   context: (q: { context?: string } = {}) => reply(() => kubeContextFor(q.context)),
   contexts: () => reply(() => kubeContextsFor()),
   containers: (q: { namespace: string; pod: string; context?: string }) => reply(() => kubeContainersFor(q.namespace, q.pod, q.context)),
+  diagnose: (q: { namespace: string; pod: string; context?: string }) => reply(async () => ({ text: await kubeDiagnose(q.namespace, q.pod, q.context) })),
   podLogs: (q: { namespace: string; pod: string; container?: string; previous?: string; tail?: string; context?: string }) =>
     reply(async () => {
       const args = ["logs", q.pod, "-n", q.namespace, "--tail", String(q.tail ?? 200)]
@@ -176,4 +177,82 @@ export const kube = {
       if (q.previous) args.push("--previous")
       return { text: await kubectl(args, q.context) }
     }),
+}
+
+// ---- diagnose: why is this pod unhealthy ------------------------------------------------------------------------
+// Reads the pod object, its events and (when it restarted) the previous container's last lines, then says what the
+// evidence points to. It only reads; every claim in the verdict is backed by a line printed under EVIDENCE.
+
+export async function kubeDiagnose(namespace: string, pod: string, context?: string): Promise<string> {
+  const obj = JSON.parse(await kubectl(["get", "pod", pod, "-n", namespace, "-o", "json"], context))
+  const events = JSON.parse(
+    await kubectl(["get", "events", "-n", namespace, "--field-selector", `involvedObject.name=${pod}`, "--sort-by=.lastTimestamp", "-o", "json"], context).catch(() => '{"items":[]}'),
+  ).items as any[]
+
+  const evidence: string[] = []
+  const verdicts: string[] = []
+  const next: string[] = []
+  const phase = String(obj.status?.phase ?? "Unknown")
+  evidence.push(`phase: ${phase}${obj.status?.reason ? ` (${obj.status.reason})` : ""}`)
+  if (obj.spec?.nodeName) evidence.push(`node: ${obj.spec.nodeName}`)
+
+  const statuses = [...(obj.status?.initContainerStatuses ?? []), ...(obj.status?.containerStatuses ?? [])] as any[]
+  let previousLogFor: string | undefined
+  for (const cs of statuses) {
+    const name = cs.name as string
+    const waiting = cs.state?.waiting
+    const terminated = cs.lastState?.terminated ?? cs.state?.terminated
+    if (cs.restartCount) evidence.push(`${name}: restarted ${cs.restartCount} time(s)`)
+    if (waiting) evidence.push(`${name}: waiting, ${waiting.reason}${waiting.message ? ` — ${String(waiting.message).split("\n")[0]}` : ""}`)
+    if (terminated) evidence.push(`${name}: last exit ${terminated.exitCode} (${terminated.reason ?? "no reason"})${terminated.finishedAt ? ` at ${terminated.finishedAt}` : ""}`)
+
+    if (waiting?.reason === "ImagePullBackOff" || waiting?.reason === "ErrImagePull") {
+      verdicts.push(`${name} cannot pull its image`)
+      next.push(`check the image name and tag, and that the node can reach the registry (pull secret in imagePullSecrets?)`)
+    } else if (waiting?.reason === "CrashLoopBackOff") {
+      previousLogFor = name
+      verdicts.push(`${name} starts and then exits, and Kubernetes keeps restarting it`)
+      next.push(`read the previous logs below, then look at the exit code`)
+    } else if (waiting?.reason === "CreateContainerConfigError" || waiting?.reason === "CreateContainerError") {
+      verdicts.push(`${name} cannot be created: ${waiting.message ?? waiting.reason}`)
+      next.push(`a ConfigMap, Secret or key it references is probably missing`)
+    }
+    if (terminated?.reason === "OOMKilled" || terminated?.exitCode === 137) {
+      const limit = obj.spec?.containers?.find((c: any) => c.name === name)?.resources?.limits?.memory
+      verdicts.push(`${name} was killed for using more memory than its limit${limit ? ` (${limit})` : " (no limit set; the node ran out)"}`)
+      next.push(`raise the memory limit or find what grows; compare with usage in the pods table`)
+      previousLogFor ??= name
+    } else if (terminated && terminated.exitCode !== 0) {
+      previousLogFor ??= name
+    }
+    if (!waiting && cs.state?.running && cs.ready === false) {
+      verdicts.push(`${name} is running but not Ready: its readiness probe is failing`)
+      next.push(`check the probe path and port against what the app really serves`)
+    }
+  }
+
+  if (phase === "Pending" && !statuses.length) {
+    const sched = events.find((e) => e.reason === "FailedScheduling")
+    verdicts.push(sched ? `the pod is not scheduled: ${String(sched.message).split("\n")[0]}` : "the pod is Pending and has no containers yet")
+    next.push(`look at node capacity, taints and the pod's requests / nodeSelector`)
+  }
+  if (obj.status?.reason === "Evicted") verdicts.push(`the pod was evicted: ${obj.status.message ?? ""}`)
+
+  const warnings = events.filter((e) => e.type === "Warning").slice(-6)
+  for (const e of warnings) evidence.push(`event ${e.reason} (x${e.count ?? 1}): ${String(e.message).split("\n")[0]}`)
+
+  let logs = ""
+  if (previousLogFor) {
+    logs = await kubectl(["logs", pod, "-n", namespace, "-c", previousLogFor, "--previous", "--tail", "15"], context).catch(() => "")
+    if (!logs) logs = await kubectl(["logs", pod, "-n", namespace, "-c", previousLogFor, "--tail", "15"], context).catch(() => "")
+  }
+
+  const out: string[] = []
+  if (phase === "Succeeded" && !verdicts.length) verdicts.push("the pod ran to completion and exited 0; nothing is wrong (a finished Job or init pod)")
+  out.push("VERDICT")
+  out.push(verdicts.length ? verdicts.map((v) => `  • ${v}`).join("\n") : phase === "Running" && !statuses.some((s) => s.ready === false) ? "  • nothing wrong found: the pod is Running and Ready" : "  • no clear cause in the pod object or its events; the evidence below is all there is")
+  out.push("", "EVIDENCE", ...evidence.map((e) => `  ${e}`))
+  if (logs.trim()) out.push("", `LAST LOG LINES (${previousLogFor})`, ...logs.trim().split("\n").map((l) => `  ${l}`))
+  if (next.length) out.push("", "NEXT", ...[...new Set(next)].map((n) => `  → ${n}`))
+  return out.join("\n")
 }
