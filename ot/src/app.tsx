@@ -36,7 +36,6 @@ import {
   isRightAligned,
   resolveKind,
   rowColor,
-  statusLook,
   sortRows,
   suggest,
   toTable,
@@ -880,7 +879,7 @@ export function App() {
     const marker = sort()?.column
     const widths = t.columns.map((column, index) => {
       const cells = rows().map((row) => (row.cells[index] ?? "").length)
-      return Math.max(column.length + (column === marker ? 1 : 0), ...cells) + 2 + (column === "STATUS" ? 2 : 0) // the chip adds a space on each side
+      return Math.max(column.length + (column === marker ? 1 : 0), ...cells) + 2
     })
     const budget = inner() - 1
     let total = widths.reduce((a, b) => a + b, 0)
@@ -966,13 +965,10 @@ export function App() {
     const t = table()!
     const widths = layout()!
     const active = index === selected()
-    // Healthy rows read in the normal text colour; a row that needs attention is coloured all through. STATUS is a
-    // filled chip in the status colour. The cursor is a filled band in the theme's primary colour.
-    const look = statusLook(t, row)
-    const color = active ? K9S.black : look.healthy ? K9S.white : look.color
+    // The cursor is a raised band with a bar in front, not a solid block: the row keeps its status colour.
+    const color = active ? K9S.black : rowColor(t, row)
     const bg = active ? K9S.sky : K9S.panel
     const used = widths.reduce((a, b) => a + b, 0)
-    const statusAt = t.columns.indexOf("STATUS")
     return (
       <text
         wrapMode="none"
@@ -984,23 +980,9 @@ export function App() {
         }}
       >
         <span> </span>
-        <span style={{ fg: color, bg, bold: active }}> </span>
-        {t.columns.map((column, c) => {
-          const w = widths[c]!
-          if (w === 0) return ""
-          const cell = row.cells[c] ?? ""
-          if (c === statusAt && cell) {
-            const chip = pad(" " + cell + " ", Math.max(3, w - 2))
-            return (
-              <>
-                <span style={{ fg: active ? look.color : K9S.black, bg: active ? K9S.black : look.color, bold: true }}>{chip}</span>
-                <span style={{ bg }}>{" ".repeat(Math.max(0, w - chip.length))}</span>
-              </>
-            )
-          }
-          return <span style={{ fg: color, bg, bold: active }}>{isRightAligned(column) ? pad(cell, w - 1, true) + " " : pad(cell, w)}</span>
-        })}
-        <span style={{ fg: color, bg, bold: active }}>{" ".repeat(Math.max(0, inner() - 1 - used))}</span>
+        <span style={{ fg: color, bg, bold: active }}>
+          {" " + t.columns.map((column, c) => (widths[c] === 0 ? "" : isRightAligned(column) ? pad(row.cells[c] ?? "", widths[c]! - 1, true) + " " : pad(row.cells[c] ?? "", widths[c]!))).join("").slice(0, Math.max(0, inner() - 1)) + " ".repeat(Math.max(0, inner() - 1 - used))}
+        </span>
         <span style={{ bg: K9S.panel }}> </span>
       </text>
     )
