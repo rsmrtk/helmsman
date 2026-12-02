@@ -11,6 +11,7 @@ import { buildXray, flatten, initialCollapsed, rollup, XRAY_KINDS, type XLine, t
 import { pulseLines, summarize, type Pulse, type Tone } from "./pulse"
 import { popeyeReport } from "./popeye"
 import { CloudK9s } from "./cloud"
+import { initScreen, INIT_TARGETS } from "./cli/init"
 import { launch } from "./launch"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
@@ -156,7 +157,7 @@ export function App() {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | undefined>()
   // port-forward: the pod being forwarded and the ports it declares (every container, TCP only)
   const [forwardTo, setForwardTo] = createSignal<{ ns: string; pod: string; ports: PickerItem<string>[] }>()
   const say = (message: string, error = false) => {
@@ -461,7 +462,8 @@ export function App() {
   const timer = setInterval(() => {
     beat++
     const heavy = view().type === "xray" || view().type === "pulse"
-    if (view().type !== "resources" && (!heavy || beat % 3 === 0)) void fetchTable(view(), loadKey())
+    // text screens are read once: logs stream by themselves, and a report (or an import) must not run again every 3 s
+    if (view().type !== "resources" && view().type !== "text" && (!heavy || beat % 3 === 0)) void fetchTable(view(), loadKey())
     refreshLoad()
   }, 3000)
   onCleanup(() => clearInterval(timer))
@@ -847,6 +849,15 @@ export function App() {
 
   // ---- sanitizer, bookmarks, plugins ------------------------------------------------------------------------------
 
+  // `:init`: import clusters (this machine, EKS, GKE, AKS) into the kubeconfig and show what happened. It changes your
+  // kubeconfig, so it runs once, and the contexts list is read again when it finishes.
+  const runInit = (targets: string[], dry: boolean) =>
+    openText("init", `init(${targets.length ? targets.join(" ") : "all"}${dry ? " · dry run" : ""})`, async () => {
+      const lines = await initScreen(targets, dry)
+      if (!dry) void sdk.client.experimental.kube.contexts()
+      return lines.join("\n")
+    })
+
   // ---- whole-cluster and multi-cluster reports (text screens) -----------------------------------------------------
 
   const who = () => cluster() ?? info()?.context ?? "current cluster"
@@ -914,6 +925,25 @@ export function App() {
     if (b.view.startsWith("xray ")) return push({ type: "xray", kind: b.view.slice(5), filter: "" })
     push({ type: "table", kind: b.view, filter: "" })
   }
+  const initPicker = (): JSX.Element => (
+    <Picker
+      title="Import clusters"
+      placeholder="Where should helmsman look for clusters?"
+      items={[
+        { title: "Everything", footer: "all", value: "all", category: "Import into the kubeconfig" },
+        { title: "This machine and this project", footer: "kind · k3d · minikube · kubeconfig files", value: "local", category: "Import into the kubeconfig" },
+        { title: "Amazon EKS", footer: "aws", value: "aws", category: "Import into the kubeconfig" },
+        { title: "Google GKE", footer: "gcp", value: "gcp", category: "Import into the kubeconfig" },
+        { title: "Azure AKS", footer: "azure", value: "azure", category: "Import into the kubeconfig" },
+        { title: "Everything, as a dry run", footer: "changes nothing", value: "dry", category: "Look first" },
+      ]}
+      onClose={() => setPicker(undefined)}
+      onSelect={(item) => {
+        setPicker(undefined)
+        queueMicrotask(() => (item.value === "dry" ? runInit(["all"], true) : runInit([item.value], false)))
+      }}
+    />
+  )
   const bookmarksPicker = (): JSX.Element => {
     const saved = loadBookmarks()
     return (
@@ -1041,6 +1071,14 @@ export function App() {
       return setPicker("themes")
     }
     if (["alias", "aliases", "a"].includes(word)) return push({ type: "resources" })
+    if (word === "init" || word === "import") {
+      const wanted = rest.filter((r) => r !== "--dry-run" && r !== "dry")
+      const dry = rest.length !== wanted.length
+      if (!wanted.length && !dry) return setPicker("init")
+      const bad = wanted.find((w) => !INIT_TARGETS.includes(w.toLowerCase()))
+      if (bad) return say(`unknown target "${bad}": use ${INIT_TARGETS.join(", ")}`, true)
+      return runInit(wanted, dry)
+    }
     if (word === "cloud" || providerOf(word)) {
       const which = word === "cloud" ? (providerOf(rest[0] ?? "") ?? "aws") : providerOf(word)!
       return setCloudOpen(which)
@@ -1582,7 +1620,7 @@ export function App() {
 
   const textLine = (line: string): JSX.Element => {
     const v = view()
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift"].includes(v.name)) {
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "head" ? K9S.aqua : K9S.sky
       return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
@@ -1643,6 +1681,7 @@ export function App() {
       "<esc>      Back/Clear",
       "<:ctx>     Pick cluster (:ctx name)",
       "<:cmd>     Command mode",
+      "<:init>    Import clusters (local, EKS, GKE, AKS); :init aws, :init dry",
       "<:cloud>   AWS / :gcp / :azure: accounts and services (i imports a cluster)",
       "<:pf>      Port-forwards running (pick one to stop)",
       "<:xray>    X-ray tree: dp sts ds rs job cj svc po (:xray dp)",
@@ -1731,6 +1770,7 @@ export function App() {
       { title: "Port-forwards running", footer: ":pf", value: "pf", category: "Screens" },
       { title: "Bookmarks", footer: ":bm", value: "bm", category: "Screens" },
       { title: "Plugins", footer: ":plugins", value: "plugins", category: "Screens" },
+      { title: "Import clusters into the kubeconfig (init)", footer: ":init", value: "init", category: "Cloud" },
       { title: "Cloud: AWS accounts, regions, services", footer: ":cloud", value: "cloud", category: "Cloud" },
       { title: "Cloud: Google Cloud", footer: ":gcp", value: "gcp", category: "Cloud" },
       { title: "Cloud: Azure", footer: ":azure", value: "azure", category: "Cloud" },
@@ -2015,6 +2055,7 @@ export function App() {
       <Show when={picker() === "ports" && forwardTo()}>{portsPicker()}</Show>
       <Show when={picker() === "forwards"}>{forwardsPicker()}</Show>
       <Show when={picker() === "bookmarks"}>{bookmarksPicker()}</Show>
+      <Show when={picker() === "init"}>{initPicker()}</Show>
       <Show when={cloudOpen()}>
         <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>
           <CloudK9s initial={cloudOpen()} onClose={() => setCloudOpen(undefined)} />

@@ -277,7 +277,7 @@ export function didYouMean(typed: string, known: string[]): string | undefined {
 }
 
 export function knownCommands(): string[] {
-  return [...KINDS.flatMap((item) => [item.kind, ...item.aliases]), "quit", "help", "ctx", "overview", "diff", "gpu", "drift", "warnings", "warn", "cloud", "aws", "gcp", "azure", "xray", "pulse", "popeye", "bookmarks", "pf", "plugins", "theme"]
+  return [...KINDS.flatMap((item) => [item.kind, ...item.aliases]), "quit", "help", "ctx", "overview", "diff", "gpu", "drift", "warnings", "warn", "cloud", "init", "aws", "gcp", "azure", "xray", "pulse", "popeye", "bookmarks", "pf", "plugins", "theme"]
 }
 
 // An ARN is long and says little: keep the name after `cluster/` (or the last path segment) and cut anything still

@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, renameSy
 import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { animatedStage } from "./anim"
+import { MARK } from "../fleet"
 import {
   PROVIDER_TITLE, c, cliOf, contextExists, currentContext, defaultKubeconfigPath, explain, identityOf, onPath, restoreContext, runCLI, truncate, whoami,
   type Provider,
@@ -85,15 +86,21 @@ class Out {
   // while a logo animates, lines wait here and are written under it
   sink: string[] | undefined
   statusFn: (message: string) => void = () => {}
-  print = (line = "") => (this.sink ? void this.sink.push(line) : void process.stdout.write(line + "\n"))
+  /** inside helmsman: lines are collected with tone markers (the screen colours them) instead of written to the terminal */
+  lines: string[] | undefined
+  constructor(tui = false) {
+    if (tui) this.lines = []
+  }
+  print = (line = "") => (this.lines ? void this.lines.push(line) : this.sink ? void this.sink.push(line) : void process.stdout.write(line + "\n"))
   status = (message: string) => this.statusFn(message)
-  ok = (name: string, detail: string) => this.print(`   ${c.green("✓")} ${label(name)} ${detail}`)
-  skip = (name: string, detail: string) => this.print(`   ${c.amber("–")} ${label(name)} ${c.dim(detail)}`)
-  fail = (name: string, detail: string) => this.print(`   ${c.red("✖")} ${label(name)} ${detail}`)
-  added = (text: string) => this.print(`   ${c.green("+")} ${text}`)
-  would = (name: string, cmd: string) => this.print(`   ${c.blue("→")} ${label(name)} ${c.dim("would run: " + cmd)}`)
-  wouldAdd = (name: string, text: string) => this.print(`   ${c.blue("→")} ${label(name)} ${c.dim(text)}`)
-  hint = (text: string) => text && this.print(`     ${c.dim(text)}`)
+  private line = (mark: string, plain: string, tui: string) => this.print(this.lines ? mark + tui : plain)
+  ok = (name: string, detail: string) => this.line(MARK.ok, `   ${c.green("✓")} ${label(name)} ${detail}`, `${label(name)} ${detail}`)
+  skip = (name: string, detail: string) => this.line(MARK.muted, `   ${c.amber("–")} ${label(name)} ${c.dim(detail)}`, `${label(name)} ${detail}`)
+  fail = (name: string, detail: string) => this.line(MARK.error, `   ${c.red("✖")} ${label(name)} ${detail}`, `${label(name)} ${detail}`)
+  added = (text: string) => this.line(MARK.ok, `   ${c.green("+")} ${text}`, `+ ${text}`)
+  would = (name: string, cmd: string) => this.line(MARK.head, `   ${c.blue("→")} ${label(name)} ${c.dim("would run: " + cmd)}`, `→ ${label(name)} would run: ${cmd}`)
+  wouldAdd = (name: string, text: string) => this.line(MARK.head, `   ${c.blue("→")} ${label(name)} ${c.dim(text)}`, `→ ${label(name)} ${text}`)
+  hint = (text: string) => text && this.line(MARK.muted, `     ${c.dim(text)}`, `    ${text}`)
   blank = () => this.print()
 }
 
@@ -438,6 +445,44 @@ async function runDemo(argv: string[]): Promise<number> {
   return 0
 }
 
+// The work of `init`, once for the terminal and once for the screen inside helmsman: the same code, only the way the
+// lines come out differs.
+async function initCore(o: InitOptions, out: Out, stage: (target: string, work: () => Promise<void>) => Promise<void>) {
+  const prev = await currentContext()
+  for (const target of o.targets) {
+    out.print(out.lines ? MARK.head + (target === "local" ? "Kubernetes (this machine)" : PROVIDER_TITLE[target]!) : "")
+    await stage(target, async () => {
+      if (target === "local") await initLocal(out, o)
+      else await initProvider(out, target as Provider, o)
+    })
+    out.blank()
+  }
+  if (!o.dryRun) {
+    try {
+      await restoreContext(prev)
+    } catch (error) {
+      out.fail("context", `could not restore your current context ${prev}: ${(error as Error).message}`)
+    }
+  }
+  const word = o.dryRun ? "would import" : "imported"
+  const n = out.imported
+  const summary = `${word} ${n} ${n === 1 ? "cluster" : "clusters"}${out.present ? `, ${out.present} already there` : ""}${out.problems ? `, ${out.problems} ${out.problems === 1 ? "problem" : "problems"}` : ""}`
+  out.print(out.lines ? (out.problems ? MARK.warn : MARK.ok) + summary : ` ${out.problems ? c.amber("!") : c.green("✓")} ${c.bold(summary)}`)
+  if (prev && !o.dryRun) out.print(out.lines ? MARK.muted + `your current context is still ${prev}` : `   ${c.dim(`your current context is still ${prev}`)}`)
+  out.blank()
+}
+
+// `:init` inside helmsman: the report as text lines (with tone markers). `onStatus` says what is being asked right now.
+export async function initScreen(targets: string[], dryRun: boolean, regions: string[] = [], onStatus?: (message: string) => void): Promise<string[]> {
+  const out = new Out(true)
+  if (onStatus) out.statusFn = onStatus
+  const o: InitOptions = { targets: parseInitTargets(targets), regions, dryRun, noAnim: true }
+  out.print(MARK.head + (dryRun ? "helmsman init: dry run, nothing is changed" : "helmsman init: your clusters, in one kubeconfig"))
+  out.blank()
+  await initCore(o, out, (_target, work) => work())
+  return out.lines!
+}
+
 export async function runInit(argv: string[]): Promise<number> {
   if (argv[0] === "demo") return runDemo(argv.slice(1))
   let o: InitOptions
@@ -451,34 +496,19 @@ export async function runInit(argv: string[]): Promise<number> {
   out.blank()
   out.print(` ${c.blue("helmsman init")}  ${c.dim(o.dryRun ? "dry run: nothing is changed" : "your clusters, in one kubeconfig")}`)
   out.blank()
-  const prev = await currentContext()
-  for (const target of o.targets) {
+  await initCore(o, out, async (target, work) => {
     await animatedStage(target, o.noAnim, (line) => out.print(line), async (stage) => {
       if (stage.animated) {
         out.sink = stage.held
         out.statusFn = stage.status
       }
-      if (target === "local") await initLocal(out, o)
-      else await initProvider(out, target as Provider, o)
+      await work()
     })
+    // written only now: the logo has stopped, so the lines cannot be drawn over
     const held = out.sink
     out.sink = undefined
     out.statusFn = () => {}
     held?.forEach((line) => out.print(line))
-    out.blank()
-  }
-  if (!o.dryRun) {
-    try {
-      await restoreContext(prev)
-    } catch (error) {
-      out.fail("context", `could not restore your current context ${prev}: ${(error as Error).message}`)
-    }
-  }
-  const word = o.dryRun ? "would import" : "imported"
-  const n = out.imported
-  const summary = `${word} ${n} ${n === 1 ? "cluster" : "clusters"}${out.present ? `, ${out.present} already there` : ""}${out.problems ? `, ${out.problems} ${out.problems === 1 ? "problem" : "problems"}` : ""}`
-  out.print(` ${out.problems ? c.amber("!") : c.green("✓")} ${c.bold(summary)}`)
-  if (prev && !o.dryRun) out.print(`   ${c.dim(`your current context is still ${prev}`)}`)
-  out.blank()
+  })
   return 0
 }

@@ -198,6 +198,7 @@ Enter on a pod opens its actions, and a row follows the mouse.
 | `:cloud`, `:aws`, `:gcp`, `:azure` | accounts and services of the three clouds. AWS regions: keys `0`-`5`, and `6` opens the list of every region. `L` signs in, `i` on an EKS / GKE / AKS row imports it into the kubeconfig |
 | `~/.config/hm/aliases.yaml`, `hotkeys.yaml`, `views.yaml` | your own aliases, hotkeys and column views, in k9s's format (k9s's own folder is read too) |
 | `helmsman --context <name> -n <ns> -c <resource>` | start in that place instead of the cluster picker |
+| `:init` (`:init aws`, `:init dry`) | the same import from inside helmsman: a list of where to look, then a screen with the result. Also `helmsman init` in a terminal, and `Everything, as a dry run` in the list |
 | `helmsman init`, `helmsman init demo`, `helmsman doctor` | import your clusters (each cloud has its own animated logo while it works, `--no-animation` turns it off), play the animations, check what helmsman needs |
 
 ### helmsman 1.x keys
