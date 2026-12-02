@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { kubeNodesTable, kubePodsTable } from "./kube-hm"
 
 // The cluster side: everything the pages read comes from kubectl, so hm needs nothing but a kubeconfig and kubectl on
@@ -273,4 +273,45 @@ export async function kubeDiagnose(namespace: string, pod: string, context?: str
   if (logs.trim()) out.push("", `LAST LOG LINES (${previousLogFor})`, ...logs.trim().split("\n").map((l) => `  ${l}`))
   if (next.length) out.push("", "NEXT", ...[...new Set(next)].map((n) => `  → ${n}`))
   return out.join("\n")
+}
+
+// ---- live logs ---------------------------------------------------------------------------------------------------
+// `kubectl logs -f` as a stream: the last `tail` lines first, then every new line as the container writes it. Chunks
+// are cut into whole lines (a partial line waits for its newline). Returns a stop function; `onEnd` fires once when
+// kubectl exits, with kubectl's own first stderr line when it failed.
+export function streamLogs(
+  q: { namespace: string; pod: string; container?: string; tail?: number; context?: string },
+  onLines: (lines: string[]) => void,
+  onEnd: (error?: string) => void,
+): () => void {
+  const args = ["logs", "-f", q.pod, "-n", q.namespace, "--tail", String(q.tail ?? 400)]
+  if (q.container) args.push("-c", q.container)
+  const child = spawn("kubectl", q.context ? [`--context=${q.context}`, ...args] : args, { stdio: ["ignore", "pipe", "pipe"] })
+  let rest = ""
+  let err = ""
+  let stopped = false
+  let ended = false
+  child.stdout.setEncoding("utf8")
+  child.stderr.setEncoding("utf8")
+  child.stdout.on("data", (chunk: string) => {
+    const parts = (rest + chunk).split("\n")
+    rest = parts.pop() ?? ""
+    if (parts.length) onLines(parts)
+  })
+  child.stderr.on("data", (chunk: string) => {
+    err += chunk
+  })
+  const finish = (error?: string) => {
+    if (ended) return
+    ended = true
+    if (rest && !stopped) onLines([rest])
+    rest = ""
+    if (!stopped) onEnd(error)
+  }
+  child.on("error", (e) => finish(e.message))
+  child.on("close", (code) => finish(code ? explain(err, q.context) : undefined))
+  return () => {
+    stopped = true
+    child.kill()
+  }
 }

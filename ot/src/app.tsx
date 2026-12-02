@@ -5,6 +5,7 @@ import { TextAttributes } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { execFile } from "node:child_process"
 import { runInteractive } from "./shims"
+import { streamLogs } from "./kube"
 import {
   HEADER_ROWS,
   bottomBorder as chromeBottomBorder,
@@ -70,6 +71,8 @@ type View =
       title: string
       fetch: () => Promise<string>
       follow: boolean
+      /** live logs: `kubectl logs -f` feeds the text as it arrives */
+      stream?: { namespace: string; pod: string; container?: string; context?: string }
       filter: string
     }
   | { type: "help" }
@@ -270,6 +273,7 @@ export function App() {
         return
       }
       if (v.type === "text") {
+        if (v.stream) return // the live stream below owns this text
         const body = await v.fetch().catch((err: unknown) => `(error: ${err instanceof Error ? err.message : String(err)})`)
         if (key !== loadKey()) return
         const first = text() === undefined
@@ -299,6 +303,55 @@ export function App() {
   createEffect(
     on(loadKey, (key) => {
       void fetchTable(view(), key)
+    }),
+  )
+
+  // Live logs: one `kubectl logs -f` per open logs screen, stopped when the screen goes away. Lines are batched and
+  // painted a few times a second; the buffer keeps the last 5000 lines. While the view is scrolled to the end it
+  // follows the new lines; scroll up and it holds still, press G (or scroll back down) and it follows again.
+  const [live, setLive] = createSignal<"live" | "ended">()
+  createEffect(
+    on(loadKey, () => {
+      const v = view()
+      setLive(undefined)
+      if (v.type !== "text" || !v.stream) return
+      const MAX = 5000
+      let buffer: string[] = []
+      let pending: string[] = []
+      let ended: string | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      setText("")
+      setScroll(Number.MAX_SAFE_INTEGER)
+      setLive("live")
+      const paint = () => {
+        timer = undefined
+        if (pending.length) {
+          buffer = buffer.concat(pending)
+          if (buffer.length > MAX) buffer = buffer.slice(buffer.length - MAX)
+          pending = []
+        }
+        setText(buffer.length ? buffer.join("\n") : ended ? "(no log lines)" : "(waiting for log lines…)")
+      }
+      const later = () => timer ?? (timer = setTimeout(paint, 100))
+      const stop = streamLogs(
+        v.stream,
+        (more) => {
+          pending.push(...more)
+          later()
+        },
+        (error) => {
+          setLive("ended")
+          if (error) {
+            ended = error
+            pending.push(`— ${error}`)
+          } else pending.push("— stream ended (the container stopped or the pod was deleted)")
+          later()
+        },
+      )
+      onCleanup(() => {
+        stop()
+        if (timer) clearTimeout(timer)
+      })
     }),
   )
 
@@ -411,8 +464,8 @@ export function App() {
 
   const rowNs = (row: Row) => row.ns ?? (effNs() === "all" ? undefined : effNs())
 
-  const openText = (name: string, title: string, fetch: () => Promise<string>, follow = false) =>
-    push({ type: "text", name, title, fetch, follow, filter: "" })
+  const openText = (name: string, title: string, fetch: () => Promise<string>, follow = false, stream?: { namespace: string; pod: string; container?: string; context?: string }) =>
+    push({ type: "text", name, title, fetch, follow, ...(stream ? { stream } : {}), filter: "" })
 
   const describe = (kind: string, row: Row) => {
     const forNs = rowNs(row)
@@ -512,6 +565,7 @@ export function App() {
           .podLogs({ namespace: forNs, pod, tail: "400", ...(container ? { container } : {}), ...(previous ? { previous: "true" } : {}), ...withCluster() } as any)
           .then((r) => (r.data?.text ?? String((r.error as any)?.message ?? ""))),
       !previous,
+      previous ? undefined : { namespace: forNs, pod, ...(container ? { container } : {}), ...withCluster() },
     )
 
   const podLogs = async (row: Row, previous: boolean) => {
@@ -624,7 +678,11 @@ export function App() {
 
   const move = (delta: number) => {
     const v = view()
-    if (v.type === "text") return setScroll(Math.max(0, textStart() + delta))
+    if (v.type === "text") {
+      const next = Math.max(0, textStart() + delta)
+      // back at the end: stick to it again so live lines keep scrolling in
+      return setScroll(next >= lines().length - bodyRows() ? Number.MAX_SAFE_INTEGER : next)
+    }
     clampSelection(selected() + delta)
   }
   const wheel = smoothCursor(move)
@@ -842,6 +900,8 @@ export function App() {
     return undefined
   }
 
+  const liveTag = () => (live() === "live" ? " ● live" : live() === "ended" ? " ○ ended" : "")
+
   const frameTitle = (): JSX.Element => {
     const v = view()
     const parts = titleParts()
@@ -850,6 +910,7 @@ export function App() {
       return (
         <>
           <span style={{ fg: K9S.aqua, bold: true }}>{v.title}</span>
+          <span style={{ fg: live() === "live" ? K9S.sky : K9S.aqua, bold: true }}>{liveTag()}</span>
           <span style={{ fg: K9S.aqua }}>{v.filter ? ` </${v.filter}>` : ""}</span>
         </>
       )
@@ -860,7 +921,7 @@ export function App() {
     const v = view()
     const parts = titleParts()
     if (parts) return frameTitleLength(parts)
-    if (v.type === "text") return v.title.length + (v.filter ? v.filter.length + 4 : 0)
+    if (v.type === "text") return v.title.length + liveTag().length + (v.filter ? v.filter.length + 4 : 0)
     return 4
   }
 
