@@ -210,6 +210,18 @@ Every attempt (allowed, refused, cancelled, finished) is appended to `~/.local/s
 what, the verdict and why. Each line carries the hash of the one before it, so an edited or removed line is detected.
 `:audit` shows the trail and checks it, `:policy` shows the rules in force. Both also exist inside nami.
 
+#### Incidents: the record of what happened and what was done
+
+`:incident new <title> [sev1..sev4]` opens an incident and makes it the one you are working on (shown in the header). From then
+on every action you try (allowed, refused, cancelled, finished) goes on its timeline with the hash of its audit line;
+`:note <text>` adds what you saw, `:todo <text>` a follow-up, `:resolve <cause>` closes it, `:incidents` lists them with the
+numbers (mean time to resolve, causes that keep coming back), `:pm` drafts the post-mortem from the record. Opening one also
+shows look-alikes from earlier incidents ("has this happened before?"). The same from a terminal: `helmsman incident
+list | show | new | note | todo | resolve | export | stats`.
+
+The record is one SQLite file, `~/.local/share/hm/incidents.db`, shared by helmsman and nami on the machine. It is separate
+from nami's own session database on purpose (that one belongs to the engine nami is built on and has its own migrations).
+
 | Screen / key | What it does |
 | --- | --- |
 | `:xray dp` (`sts` `ds` `rs` `job` `cj` `svc` `po`) | a tree of what a kind owns and uses: namespace, workload, replica set, pod, containers, with the config maps, secrets, claims and service account each pod refers to. A failing pod colours every ancestor. Enter / `Space` fold, `*` folds everything, `d` `y` `l` act on the node |

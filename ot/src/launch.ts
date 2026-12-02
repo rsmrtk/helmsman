@@ -25,7 +25,7 @@ export function parseLaunch(argv: string[]): Launch {
 
 export const launch: Launch = (() => {
   try {
-    return parseLaunch(process.argv.slice(2).filter((a) => !["init", "doctor", "version", "help"].includes(a)))
+    return parseLaunch(process.argv.slice(2).filter((a) => !["init", "doctor", "version", "help", "incident"].includes(a)))
   } catch {
     return {}
   }

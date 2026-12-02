@@ -1,6 +1,7 @@
 import { VERSION } from "./shims"
 import { DOCTOR_HELP, runDoctor } from "./cli/doctor"
 import { INIT_HELP, runInit } from "./cli/init"
+import { INCIDENT_HELP, runIncident } from "./cli/incident"
 
 // `helmsman version` / `--version` / `help` answer and leave: scripts, brew's own test and a curious human all expect
 // that without a terminal being taken over.
@@ -16,10 +17,20 @@ usage: helmsman            open the browser on your current kubeconfig
        helmsman --context <name> -n <namespace> -c <resource>   open that place directly
        helmsman init       import your clusters (local, EKS, GKE, AKS) into the kubeconfig
        helmsman doctor     check what helmsman needs
+       helmsman incident   the incident record: list, show, new, note, todo, resolve, export, stats
        helmsman version    print the version
 
 inside: ? lists every key, : goes anywhere, / filters, Enter on a pod opens its actions, esc goes back.`)
   process.exit(0)
+}
+
+if (arg === "incident") {
+  const rest = process.argv.slice(3)
+  if (rest.includes("--help") || rest.includes("-h")) {
+    console.log(INCIDENT_HELP)
+    process.exit(0)
+  }
+  process.exit(await runIncident(rest))
 }
 
 // the two commands that never open the screen

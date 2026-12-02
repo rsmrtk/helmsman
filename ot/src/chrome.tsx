@@ -50,6 +50,8 @@ export function headerLine(input: {
   readOnly: boolean
   /** what to show for the mode when it is more than read-only / read-write, e.g. "read-only (policy)" */
   modeText?: string
+  /** "INC-0003  title  ·  open  ·  sev2" while an incident is being worked on */
+  incident?: string
   version: string
   cpu?: string
   mem?: string
@@ -78,7 +80,16 @@ export function headerLine(input: {
         </text>
       </box>
     )
-  if (input.index === 4) return <text wrapMode="none"> </text>
+  // the fifth row is free: it carries the incident being worked on, so it is never forgotten that what you do is being recorded
+  if (input.index === 4)
+    return input.incident ? (
+      <text wrapMode="none">
+        <span>{" ".repeat(Math.max(0, Math.floor((input.width - input.incident.length - 2) / 2)))}</span>
+        <span style={{ fg: K9S.darkOrange, bold: true }}>{"● " + input.incident}</span>
+      </text>
+    ) : (
+      <text wrapMode="none"> </text>
+    )
 
   if (input.index === 1) {
     const k8s = input.detail ?? (input.version ? "k8s " + input.version.replace(/-eks.*$/, "") : "")

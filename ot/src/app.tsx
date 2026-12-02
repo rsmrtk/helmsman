@@ -16,6 +16,8 @@ import { launch } from "./launch"
 import { ACTION_CLASS, audit, auditFile, effectiveMode, evaluate, loadPolicy, readAudit, verifyAudit, type Action, type Mode, type Outcome } from "./safety"
 import { assess, type Assessment } from "./blast"
 import { Confirm, type ConfirmProps } from "./confirm"
+import { openStore, type Incident, type Severity, type Status, type Store } from "./incidents"
+import { headerChip, incidentLines, incidentsLines, incidentId } from "./incident-view"
 import { click } from "./mouse"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
@@ -140,6 +142,21 @@ export function App() {
   const policy = loadPolicy()
   const [chosenMode, setChosenMode] = createSignal<Mode | undefined>(launch.write ? "readwrite" : undefined)
   const [confirmReq, setConfirmReq] = createSignal<ConfirmProps>()
+  // ---- incidents: the record of what happened and what was done about it -------------------------------------------
+  let incStore: Store | undefined
+  let storeError: string | undefined
+  const incidentStore = (): Store | undefined => {
+    if (incStore) return incStore
+    try {
+      return (incStore = openStore())
+    } catch (error) {
+      storeError = error instanceof Error ? error.message : String(error)
+      return undefined
+    }
+  }
+  const [active, setActive] = createSignal<Incident | undefined>()
+  const refreshActive = () => setActive(incidentStore()?.active())
+  onCleanup(() => incStore?.close())
   // your own aliases, hotkeys and column views (aliases.yaml, hotkeys.yaml, views.yaml: the k9s files)
   const userAliases = loadAliases()
   const userHotkeys = loadHotkeys().filter((h) => parseShortcut(h.shortCut))
@@ -165,7 +182,7 @@ export function App() {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | undefined>()
   // port-forward: the pod being forwarded and the ports it declares (every container, TCP only)
   const [forwardTo, setForwardTo] = createSignal<{ ns: string; pod: string; ports: PickerItem<string>[] }>()
   const say = (message: string, error = false) => {
@@ -469,6 +486,7 @@ export function App() {
   let beat = 0
   // problems with the rules, or a record that cannot be kept, are said once at the start rather than found out at the worst moment
   onMount(() => {
+    refreshActive()
     const problems = (policy as unknown as { problems?: string[] }).problems ?? []
     if (problems.length) notify(`Policy: ${problems.length} problem(s), those rules are skipped. See :policy`, "error", 9000)
     else if (policy.auditRequired) {
@@ -648,12 +666,22 @@ export function App() {
 
   // Writes one line of the audit trail. False means it could not be written.
   const record = (q: Ask, outcome: Outcome, reason?: string, ms?: number) => {
+    let entry
     try {
-      audit(auditFile(policy), { context: ctxName(), namespace: q.namespace, action: q.action, kind: q.kind, name: q.name, detail: q.detail, outcome, reason, mode: modeNow().mode, ms })
-      return true
+      entry = audit(auditFile(policy), { context: ctxName(), namespace: q.namespace, action: q.action, kind: q.kind, name: q.name, detail: q.detail, outcome, reason, mode: modeNow().mode, ms })
     } catch {
       return false
     }
+    // while an incident is being worked on, what was tried (and how it went) goes on its timeline, pointing at the audit line.
+    // "approved" goes on it at once, and the end follows: a long action (a drain, a delete that waits for the pod) is on the
+    // timeline from the moment it began, even if hm is closed before it finishes. Writing here must never stop the action.
+    const inc = active()
+    if (inc && q.action !== "mode") {
+      try {
+        incidentStore()?.event(inc.id, { kind: "action", target: [q.namespace, q.kind, q.name].filter(Boolean).join("/"), text: `${q.action}: ${outcome}${reason ? ` (${reason})` : ""}`, audit_hash: entry.hash, session_id: entry.session, detail: { detail: q.detail, ms, context: ctxName() } })
+      } catch {}
+    }
+    return true
   }
 
   // The one road to a change: policy, then mode, then (for changes) a look at what it touches and a yes, and every step on
@@ -1013,6 +1041,149 @@ export function App() {
       return text || `${MARK.warn}nothing was imported: see the message in the corner, and :audit`
     })
 
+  // ---- incident commands -------------------------------------------------------------------------------------------
+
+  const requireStore = (): Store => {
+    const st = incidentStore()
+    if (!st) throw new Error(`The incident store cannot be opened: ${storeError ?? "unknown error"}`)
+    return st
+  }
+  const withStore = (run: (st: Store) => void) => {
+    try {
+      run(requireStore())
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), "error")
+    }
+  }
+  const showIncident = (inc: Incident) =>
+    openText("incident", `${incidentId(inc)}`, async () => {
+      const st = requireStore()
+      const fresh = st.get(inc.id) ?? inc
+      return incidentLines(fresh, st.timeline(inc.id), st.todos(inc.id), st.similar([fresh.title, fresh.root_cause].join(" "), { exclude: inc.id, limit: 4 })).join("\n")
+    })
+
+  const incidentCommand = (args: string[]) =>
+    withStore((st) => {
+      const sub = (args[0] ?? "").toLowerCase()
+      if (!sub) return setPicker("incident")
+      if (sub === "new" || sub === "open") {
+        let rest = args.slice(1)
+        let severity: Severity | undefined
+        const sev = rest.find((a) => /^sev[1-4]$/i.test(a))
+        if (sev) {
+          severity = sev.toLowerCase() as Severity
+          rest = rest.filter((a) => a !== sev)
+        }
+        const inc = st.open({ title: rest.join(" "), context: ctxName(), namespace: effNs() === "all" ? "" : effNs(), severity })
+        st.setActive(inc.id)
+        refreshActive()
+        const hits = st.similar(inc.title, { exclude: inc.id, limit: 3 })
+        notify(`${incidentId(inc)} opened and now being worked on: what you do here goes on its timeline.${hits.length ? ` ${hits.length} similar before: :incident show` : ""}`, "success", 6000)
+        return showIncident(inc)
+      }
+      if (sub === "show" || sub === "timeline") {
+        const cur = st.active()
+        return cur ? showIncident(cur) : notify("No incident is being worked on: :incident new <title>", "info")
+      }
+      if (sub === "leave" || sub === "pause") {
+        st.setActive(undefined)
+        refreshActive()
+        return notify("Left the incident (it stays open). :incident to come back.", "info")
+      }
+      const target = st.get(sub.replace(/^inc-?/i, ""))
+      if (!target) return notify(`No incident "${args[0]}": :incidents lists them`, "error")
+      st.setActive(target.status === "resolved" ? undefined : target.id)
+      refreshActive()
+      showIncident(target)
+    })
+
+  const addNote = (text: string) =>
+    withStore((st) => {
+      const cur = st.active()
+      if (!cur) return notify("No incident is being worked on: :incident new <title>", "info")
+      if (!text.trim()) return notify("Write what you saw: :note <text>", "info")
+      st.event(cur.id, { kind: "note", text: text.trim() })
+      notify(`Noted on ${incidentId(cur)}`, "success", 2500)
+    })
+
+  const todoCommand = (text: string) =>
+    withStore((st) => {
+      const cur = st.active()
+      if (!cur) return notify("No incident is being worked on: :incident new <title>", "info")
+      if (text.trim()) {
+        st.addTodo(cur.id, text)
+        return notify(`Added to the to-do of ${incidentId(cur)}`, "success", 2500)
+      }
+      if (!st.todos(cur.id).length) return notify("Nothing to do yet: :todo <text> adds one", "info")
+      setPicker("todos")
+    })
+
+  const setIncidentStatus = (status: Status, cause: string) =>
+    withStore((st) => {
+      const cur = st.active()
+      if (!cur) return notify("No incident is being worked on: :incident new <title>", "info")
+      if (cause.trim()) st.update(cur.id, { root_cause: cause.trim() })
+      st.setStatus(cur.id, status)
+      if (status === "resolved") st.setActive(undefined)
+      refreshActive()
+      notify(`${incidentId(cur)} ${status}${status === "resolved" && !cause.trim() && !cur.root_cause ? ". Add the cause with :resolve <cause> next time: it is what finds look-alikes later" : ""}`, "success", 6000)
+      showIncident(st.get(cur.id)!)
+    })
+
+  const postmortem = (num?: string) =>
+    withStore((st) => {
+      const inc = num ? st.get(num.replace(/^inc-?/i, "")) : (st.active() ?? st.list({ limit: 1 })[0])
+      if (!inc) return notify("No incident to write up", "info")
+      openText("postmortem", `post-mortem ${incidentId(inc)}`, async () => st.postmortem(inc.id))
+    })
+
+  const incidentPicker = (): JSX.Element => {
+    const st = incidentStore()
+    const live = st?.list({ status: "active", limit: 30 }) ?? []
+    const cur = st?.active()
+    return (
+      <Picker
+        title="Incidents"
+        placeholder="Open one, or start a new one: :incident new <title>"
+        items={[
+          ...(cur ? [{ title: `Show ${incidentId(cur)}: ${cur.title}`, footer: "now", value: "show", category: "Now" }, { title: "Resolve it", footer: ":resolve <cause>", value: "resolve", category: "Now" }, { title: "Leave it open and step away", footer: ":incident leave", value: "leave", category: "Now" }] : []),
+          ...live.filter((i) => i.id !== cur?.id).map((i) => ({ title: `${incidentId(i)}  ${i.title}`, footer: `${i.status} · ${i.severity}`, value: `open:${i.num}`, category: "Open incidents" })),
+          { title: "All incidents and the numbers", footer: ":incidents", value: "all", category: "More" },
+          { title: "Post-mortem draft", footer: ":pm", value: "pm", category: "More" },
+        ]}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          queueMicrotask(() => {
+            if (item.value === "show") return incidentCommand(["show"])
+            if (item.value === "resolve") return setIncidentStatus("resolved", "")
+            if (item.value === "leave") return incidentCommand(["leave"])
+            if (item.value === "all") return runCommand("incidents")
+            if (item.value === "pm") return postmortem()
+            if (item.value.startsWith("open:")) return incidentCommand([item.value.slice(5)])
+          })
+        }}
+      />
+    )
+  }
+  const todosPicker = (): JSX.Element => {
+    const st = incidentStore()
+    const cur = st?.active()
+    const list = cur && st ? st.todos(cur.id) : []
+    return (
+      <Picker
+        title="To-do"
+        placeholder="Tick or untick one"
+        items={list.map((t) => ({ title: `${t.done ? "[x]" : "[ ]"} ${t.text}`, value: t.id }))}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          st?.toggleTodo(item.value)
+        }}
+      />
+    )
+  }
+
   // ---- :audit and :policy --------------------------------------------------------------------------------------------
 
   const auditScreen = () =>
@@ -1291,6 +1462,12 @@ export function App() {
     if (word === "rw" || word === "readwrite") return setMode("readwrite")
     if (word === "ro" || word === "readonly") return setMode("readonly")
     if (word === "mode") return notify(`${ctxName() || "this cluster"}: ${modeNow().mode}${modeNow().locked ? " (pinned by policy)" : ""}`, "info")
+    if (word === "incident" || word === "inc") return incidentCommand(rest)
+    if (word === "incidents") return openText("incidents", "incidents", async () => incidentsLines(requireStore(), active()).join("\n"))
+    if (word === "note") return addNote(rest.join(" "))
+    if (word === "todo" || word === "todos") return todoCommand(rest.join(" "))
+    if (word === "resolve" || word === "mitigate") return setIncidentStatus(word === "resolve" ? "resolved" : "mitigated", rest.join(" "))
+    if (word === "pm" || word === "postmortem") return postmortem(rest[0])
     if (word === "audit") return auditScreen()
     if (word === "policy") return policyScreen()
     if (word === "overview") return overview()
@@ -1605,6 +1782,7 @@ export function App() {
       index,
       width: W(),
       context: shortenValue(i?.context ?? "…"),
+      incident: headerChip(active()),
       readOnly: readOnlyNow(),
       modeText: modeNow().locked ? "read-only (policy)" : undefined,
       version: i?.version ?? "",
@@ -1833,7 +2011,7 @@ export function App() {
 
   const textLine = (line: string): JSX.Element => {
     const v = view()
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy"].includes(v.name)) {
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "head" ? K9S.aqua : K9S.sky
       return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
@@ -1896,6 +2074,9 @@ export function App() {
       "<:cmd>     Command mode",
       "<:rw>      Allow changes (:ro back). Every change asks first and is recorded",
       "<:audit>   The record of every action, with a check that it was not altered",
+      "<:incident> Open (new <title> [sev2]), resume, leave; what you do is put on its timeline",
+      "<:note>    Add what you saw to the incident; :todo adds / ticks a follow-up",
+      "<:resolve> Close it (:resolve <cause>); :mitigate; :incidents the list and numbers; :pm the write-up",
       "<:policy>  The rules in force: mode, locks, allow / confirm / deny",
       "<:init>    Import clusters (local, EKS, GKE, AKS); :init aws, :init dry",
       "<:cloud>   AWS / :gcp / :azure: accounts and services (i imports a cluster)",
@@ -1987,6 +2168,9 @@ export function App() {
       { title: "Allow changes (read-write)", footer: ":rw", value: "rw", category: "Safety" },
       { title: "Back to read-only", footer: ":ro", value: "ro", category: "Safety" },
       { title: "Audit trail: every action, checked for tampering", footer: ":audit", value: "audit", category: "Safety" },
+      { title: "Incident: open, resume, resolve", footer: ":incident", value: "incident", category: "Incidents" },
+      { title: "Incidents: the list and the numbers", footer: ":incidents", value: "incidents", category: "Incidents" },
+      { title: "Post-mortem draft from the record", footer: ":pm", value: "pm", category: "Incidents" },
       { title: "Policy: the rules in force", footer: ":policy", value: "policy", category: "Safety" },
       { title: "Bookmarks", footer: ":bm", value: "bm", category: "Screens" },
       { title: "Plugins", footer: ":plugins", value: "plugins", category: "Screens" },
@@ -2300,6 +2484,8 @@ export function App() {
       <Show when={picker() === "bookmarks"}>{untrack(bookmarksPicker)}</Show>
       <Show when={confirmReq()}>{untrack(() => <Confirm {...confirmReq()!} />)}</Show>
       <Show when={picker() === "init"}>{untrack(initPicker)}</Show>
+      <Show when={picker() === "incident"}>{untrack(incidentPicker)}</Show>
+      <Show when={picker() === "todos"}>{untrack(todosPicker)}</Show>
       <Show when={cloudOpen()}>
         <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>
           <CloudK9s initial={cloudOpen()} onClose={() => setCloudOpen(undefined)} />
