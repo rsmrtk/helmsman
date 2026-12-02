@@ -69,9 +69,9 @@ You need a kubeconfig (anything `kubectl` can use) and `kubectl` on your `PATH`.
 
 > **helmsman 2.0** is a new program: the interface was rewritten on [OpenTUI](https://github.com/sst/opentui) (the
 > engine behind nami) and lives in [`ot/`](ot). It ships as one self-contained executable, `helmsman`, with `hm` as a
-> short alias. Homebrew and `make install` give you 2.0. The Go helmsman 1.x (the rest of this repository) had xray,
-> pulse, popeye, bookmarks, plugins, skins, `hm init` and `hm doctor`; those are **not in 2.0 yet**, and the sections
-> below marked *1.x* describe them. Build 1.x with `make install-go` (installs `helmsman-go`).
+> short alias. Homebrew and `make install` give you 2.x. `helmsman init` and `helmsman doctor` are back (2.1). The Go
+> helmsman 1.x (the rest of this repository) also had xray, pulse, popeye, bookmarks, plugins and skins; those are
+> **not in 2.x yet**. Build 1.x with `make install-go` (installs `helmsman-go`).
 
 ### With Go (1.x)
 
@@ -98,7 +98,7 @@ make install                    # needs Bun: builds helmsman 2.x, copies it and 
 `~/.local/bin` must be on your `PATH` (it is on most Linux distributions; on macOS add
 `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`).
 
-### Your clusters (1.x)
+### Your clusters
 
 ```sh
 helmsman init                          # same as `init all`
@@ -129,7 +129,7 @@ replaces the [Nerd Font](https://www.nerdfonts.com/) icons with text. In a termi
 protocol (kitty; others are detected by asking the terminal) the glyph in the heading is drawn twice as big;
 `HELMSMAN_ICON_SCALE=1` turns that off, `3` or `4` makes it bigger. Below 45 columns the logo is plain text.
 
-### Something not working? (1.x)
+### Something not working?
 
 ```sh
 helmsman doctor              # kubeconfig, the cluster behind your context, terminal, Nerd Font, cloud CLIs
