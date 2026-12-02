@@ -69,9 +69,10 @@ You need a kubeconfig (anything `kubectl` can use) and `kubectl` on your `PATH`.
 
 > **helmsman 2.0** is a new program: the interface was rewritten on [OpenTUI](https://github.com/sst/opentui) (the
 > engine behind nami) and lives in [`ot/`](ot). It ships as one self-contained executable, `helmsman`, with `hm` as a
-> short alias. Homebrew and `make install` give you 2.x. `helmsman init` and `helmsman doctor` are back (2.1). The Go
-> helmsman 1.x (the rest of this repository) also had xray, pulse, popeye, bookmarks, plugins and skins; those are
-> **not in 2.x yet**. Build 1.x with `make install-go` (installs `helmsman-go`).
+> short alias. Homebrew and `make install` give you 2.x, which has `init`, `doctor`, x-ray, pulse, a sanitizer, bookmarks,
+> k9s plugins and k9s skins (see *Using it*). The Go helmsman 1.x (the rest of this repository) also has the init
+> animations, `:overview`, `:diff`, `:gpu`, `:drift`, `:argo`, `:cloud`, custom aliases / views / hotkeys and the CPU trend
+> column; those are **not in 2.x**. Build 1.x with `make install-go` (installs `helmsman-go`).
 
 ### With Go (1.x)
 
@@ -171,6 +172,26 @@ Check the install with `helmsman version`. A Go toolchain (see `go.mod` for the 
 build; running needs nothing else.
 
 ## Using it
+
+### helmsman 2.x
+
+`helmsman` (or `hm`) opens on your clusters: Enter drills in (cluster, nodes, namespaces, pods, containers). Everything
+is read through `kubectl`, with the kubeconfig you already have. `?` lists every key, `:` jumps anywhere, `/` filters,
+Enter on a pod opens its actions, and a row follows the mouse.
+
+| Screen / key | What it does |
+| --- | --- |
+| `:xray dp` (`sts` `ds` `rs` `job` `cj` `svc` `po`) | a tree of what a kind owns and uses: namespace, workload, replica set, pod, containers, with the config maps, secrets, claims and service account each pod refers to. A failing pod colours every ancestor. Enter / `Space` fold, `*` folds everything, `d` `y` `l` act on the node |
+| `:pulse` | the cluster at a glance: pods by phase, nodes, workloads, CPU / MEM history, the latest warnings |
+| `:popeye` | a sanitizer: failing pods, missing probes and limits, `:latest` images, services with no endpoints, unbound claims, config maps and secrets nothing reads. Findings have stable `POP-` codes, a score and a grade |
+| `p` on a pod | port-forward in the background; a pop-up says when it is up, `:pf` lists and stops them |
+| `Shift-L` / `l` | previous / live logs (`kubectl logs -f`) |
+| `Ctrl-B`, `:bm` | save the current place, or open a saved one (`~/.config/hm/bookmarks.yaml`) |
+| `:theme`, `:skin <name>` | 32 themes and the 43 bundled k9s skins (`k9s:<name>`); skins in `~/.config/hm/skins` or k9s's own folder are listed too |
+| `:plugins` | k9s plugins, read from `plugins.yaml` / `plugins/*.yaml` in `~/.config/hm` and `~/.config/k9s`. `$NAMESPACE $NAME $CONTEXT $CLUSTER $RESOURCE_NAME $FILTER $KUBECONFIG $COL-<COLUMN>` are filled in; plugins appear in a pod's actions |
+| `helmsman init`, `helmsman doctor` | import your clusters, check what helmsman needs |
+
+### helmsman 1.x keys
 
 ```sh
 helmsman                          # start on the cluster picker
