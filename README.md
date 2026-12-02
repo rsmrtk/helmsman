@@ -69,10 +69,10 @@ You need a kubeconfig (anything `kubectl` can use) and `kubectl` on your `PATH`.
 
 > **helmsman 2.0** is a new program: the interface was rewritten on [OpenTUI](https://github.com/sst/opentui) (the
 > engine behind nami) and lives in [`ot/`](ot). It ships as one self-contained executable, `helmsman`, with `hm` as a
-> short alias. Homebrew and `make install` give you 2.x, which has `init`, `doctor`, x-ray, pulse, a sanitizer, bookmarks,
-> k9s plugins and k9s skins (see *Using it*). The Go helmsman 1.x (the rest of this repository) also has the init
-> animations, `:overview`, `:diff`, `:gpu`, `:drift`, `:argo`, `:cloud`, custom aliases / views / hotkeys and the CPU trend
-> column; those are **not in 2.x**. Build 1.x with `make install-go` (installs `helmsman-go`).
+> short alias. Homebrew and `make install` give you 2.x, which has everything 1.x had that is listed under *Using it*:
+> `init` (with the logo animations), `doctor`, x-ray, pulse, a sanitizer, bookmarks, k9s plugins and skins, your own
+> aliases / hotkeys / views, `:overview`, `:diff`, `:gpu`, `:warnings`, `:drift`, `:argo`, `:isvc` and `:cloud`. The Go
+> helmsman 1.x (the rest of this repository) is still buildable with `make install-go` (installs `helmsman-go`).
 
 ### With Go (1.x)
 
@@ -189,7 +189,16 @@ Enter on a pod opens its actions, and a row follows the mouse.
 | `Ctrl-B`, `:bm` | save the current place, or open a saved one (`~/.config/hm/bookmarks.yaml`) |
 | `:theme`, `:skin <name>` | 32 themes and the 43 bundled k9s skins (`k9s:<name>`); skins in `~/.config/hm/skins` or k9s's own folder are listed too |
 | `:plugins` | k9s plugins, read from `plugins.yaml` / `plugins/*.yaml` in `~/.config/hm` and `~/.config/k9s`. `$NAMESPACE $NAME $CONTEXT $CLUSTER $RESOURCE_NAME $FILTER $KUBECONFIG $COL-<COLUMN>` are filled in; plugins appear in a pod's actions |
-| `helmsman init`, `helmsman doctor` | import your clusters, check what helmsman needs |
+| `:overview` | every cluster in the kubeconfig: version, nodes, pods, problems (unreachable ones are named, not skipped) |
+| `:diff <ctx-a> <ctx-b> [ns]` | workloads, services, ingresses and config maps of two clusters side by side; secrets and config maps are compared by a hash, never shown |
+| `:gpu` | GPU capacity per node and the pods holding it |
+| `:warnings` (`:warn`) | Warning events merged by object and reason, most repeated first |
+| `:drift <argo-app> [ns]` | which resources of an Argo CD application differ from git, worst first |
+| `:argo` (`:app`), `:isvc` | Argo CD applications, KServe inference services |
+| `:cloud`, `:aws`, `:gcp`, `:azure` | accounts and services of the three clouds. AWS regions: keys `0`-`5`, and `6` opens the list of every region. `L` signs in, `i` on an EKS / GKE / AKS row imports it into the kubeconfig |
+| `~/.config/hm/aliases.yaml`, `hotkeys.yaml`, `views.yaml` | your own aliases, hotkeys and column views, in k9s's format (k9s's own folder is read too) |
+| `helmsman --context <name> -n <ns> -c <resource>` | start in that place instead of the cluster picker |
+| `helmsman init`, `helmsman init demo`, `helmsman doctor` | import your clusters (each cloud has its own animated logo while it works, `--no-animation` turns it off), play the animations, check what helmsman needs |
 
 ### helmsman 1.x keys
 

@@ -10,6 +10,11 @@ import { explain, kubectl, streamLogs } from "./kube"
 import { buildXray, flatten, initialCollapsed, rollup, XRAY_KINDS, type XLine, type XNode } from "./xray"
 import { pulseLines, summarize, type Pulse, type Tone } from "./pulse"
 import { popeyeReport } from "./popeye"
+import { CloudK9s } from "./cloud"
+import { launch } from "./launch"
+import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
+import { providerOf, type Provider } from "./cloud-data"
+import { MARK, diffReport, diffWorkloads, driftReport, fetchOverview, fetchWorkloads, gpuReport, overviewReport, toneOf, warningsReport } from "./fleet"
 import { bookmarkLabel, loadBookmarks, toggleBookmark, type Bookmark } from "./bookmarks"
 import { expandVars, inScope, loadPlugins, parseShortcut, type Plugin } from "./plugins"
 import {
@@ -95,13 +100,16 @@ export function App() {
 
   onMount(() => dialog.setSize("full"))
 
-  const [ns, setNsSignal] = createSignal("all")
+  const [ns, setNsSignal] = createSignal(launch.namespace ?? "all")
   // Node picked on the way contexts → nodes → namespaces → pods (as in helmsman); narrows the pods step.
   const [pickedNode, setPickedNode] = createSignal<string>()
   // kubeconfig context this screen talks to; undefined = kubectl's current one.
-  const [cluster, setCluster] = createSignal<string>()
+  const [cluster, setCluster] = createSignal<string | undefined>(launch.context)
   const [favorites, setFavorites] = createSignal<string[]>(["all", "default"])
-  const [store, setStore] = createStore<{ stack: View[] }>({ stack: [{ type: "table", kind: "contexts", filter: "" }] })
+  const [store, setStore] = createStore<{ stack: View[] }>({
+    // `helmsman --context prod -n web -c pods` starts in that place; with none of them it starts on the cluster picker
+    stack: launch.context || launch.namespace || launch.command ? [{ type: "table", kind: resolveKind(launch.command ?? "pods").kind, filter: "" }] : [{ type: "table", kind: "contexts", filter: "" }],
+  })
   // Whole-cluster CPU and MEM for the header, summed from the nodes table like helmsman's.
   const [load, setLoad] = createSignal<{ cpu: string; mem: string }>()
   const [info, setInfo] = createSignal<{ context: string; cluster: string; user: string; version: string }>()
@@ -123,6 +131,15 @@ export function App() {
   const [pulseData, setPulseData] = createSignal<Pulse>()
   const [history, setHistory] = createSignal<{ cpu: number[]; mem: number[] }>({ cpu: [], mem: [] })
   const plugins = loadPlugins()
+  // your own aliases, hotkeys and column views (aliases.yaml, hotkeys.yaml, views.yaml: the k9s files)
+  const userAliases = loadAliases()
+  const userHotkeys = loadHotkeys().filter((h) => parseShortcut(h.shortCut))
+  const userViews = loadViews()
+  // `:cloud`: the AWS / Google Cloud / Azure browser, drawn over this screen so nothing here is lost
+  const [cloudOpen, setCloudOpen] = createSignal<Provider | undefined>()
+  // running port-forwards, declared here because the pod list marks the pods they belong to
+  type Forward = { id: number; ns: string; pod: string; local: string; remote: string; stop: () => void }
+  const [forwards, setForwards] = createSignal<Forward[]>([])
 
   const view = createMemo(() => store.stack.at(-1)!)
   const tableView = () => {
@@ -333,7 +350,7 @@ export function App() {
         if (v.prefix) next = { ...next, rows: next.rows.filter((row) => row.name.startsWith(`${v.prefix}-`)) }
         // An `all` row first, so every namespace's pods are one Enter away.
         if (v.kind === "namespaces") next = { ...next, rows: [{ name: "all", cells: ["[all]", "", ""] }, ...next.rows] }
-        setTable(next)
+        setTable(applyColumns(next, viewFor(userViews, v.kind)))
         setLoadError(undefined)
         return
       }
@@ -455,14 +472,15 @@ export function App() {
     const t = table()
     const v = tableView()
     if (!t) return undefined
-    return v?.sort ?? defaultSort(t.columns)
+    const own = v ? viewFor(userViews, v.kind)?.sort : undefined
+    return v?.sort ?? (own && t.columns.includes(own.column) ? own : undefined) ?? defaultSort(t.columns)
   })
 
   // ctrl-z: only rows whose status is not healthy, as in helmsman.
   const [problemsOnly, setProblemsOnly] = createSignal(false)
   const [armed, setArmed] = createSignal<{ what: string; at: number }>()
 
-  const rows = createMemo<Row[]>(() => {
+  const baseRows = createMemo<Row[]>(() => {
     const t = table()
     const v = view()
     if (!t) return []
@@ -474,6 +492,19 @@ export function App() {
     return filtered.filter((row) => row.name !== "all" && !/^(Running|Completed|Succeeded|Active|Ready|Bound|Available)$/i.test(row.cells[status] ?? ""))
   })
 
+  // The PF column says what a pod's ports are: `*` it declares some, `F` a port-forward to it is running right now.
+  const rows = createMemo<Row[]>(() => {
+    const list = baseRows()
+    const t = table()
+    const running = forwards()
+    if (!t || !running.length) return list
+    const pf = t.columns.indexOf("PF")
+    if (pf < 0 || view().type !== "table" || (view() as { kind?: string }).kind !== "pods") return list
+    return list.map((row) => {
+      const ns = row.ns ?? (effNs() === "all" ? undefined : effNs())
+      return running.some((f) => f.pod === row.name && f.ns === ns) ? { ...row, cells: row.cells.map((cell, i) => (i === pf ? "F" : cell)) } : row
+    })
+  })
   const pickerRows = createMemo<Row[]>(() =>
     counts().map((item) => ({ name: item.name, cells: [item.name, item.alias, String(item.count)] })),
   )
@@ -649,8 +680,6 @@ export function App() {
 
   // Port-forwards run in the background: hm stays on screen, a pop-up says when the tunnel is up (or why it is not),
   // and `:pf` lists the running ones and stops them. They all end when hm does.
-  type Forward = { id: number; ns: string; pod: string; local: string; remote: string; stop: () => void }
-  const [forwards, setForwards] = createSignal<Forward[]>([])
   let forwardId = 0
   const stopAllForwards = () => forwards().forEach((f) => f.stop())
   onCleanup(stopAllForwards)
@@ -818,6 +847,41 @@ export function App() {
 
   // ---- sanitizer, bookmarks, plugins ------------------------------------------------------------------------------
 
+  // ---- whole-cluster and multi-cluster reports (text screens) -----------------------------------------------------
+
+  const who = () => cluster() ?? info()?.context ?? "current cluster"
+  const overview = () =>
+    openText("overview", "overview(all clusters)", async () => {
+      const list = await sdk.client.experimental.kube.contexts()
+      const names = (list.data ?? []).map((c) => c.name).sort()
+      if (!names.length) return MARK.muted + "no clusters in the kubeconfig: run helmsman init"
+      const current = (list.data ?? []).find((c) => c.current)?.name ?? ""
+      return overviewReport(await fetchOverview(names), cluster() ?? current).join("\n")
+    })
+  const gpuScreen = () =>
+    openText("gpu", `gpu(${who()})`, async () => {
+      const ctx = cluster() || undefined
+      const [nodes, pods] = await Promise.all([kubectl(["get", "nodes", "-o", "json"], ctx), kubectl(["get", "pods", "-A", "-o", "json"], ctx)])
+      return gpuReport(JSON.parse(nodes).items ?? [], JSON.parse(pods).items ?? []).join("\n")
+    })
+  const warningsScreen = () => {
+    const forNs = effNs()
+    openText("warnings", `warnings(${who()} · ${forNs === "all" ? "all namespaces" : forNs})`, async () => {
+      const raw = await kubectl(["get", "events", ...(forNs === "all" ? ["-A"] : ["-n", forNs]), "--field-selector", "type=Warning", "-o", "json"], cluster() || undefined)
+      return warningsReport(JSON.parse(raw).items ?? []).join("\n")
+    })
+  }
+  const diffScreen = (a: string, b: string, forNs: string) =>
+    openText("diff", `diff(${a} vs ${b})`, async () => {
+      const [wa, wb] = await Promise.all([fetchWorkloads(a, forNs), fetchWorkloads(b, forNs)])
+      return diffReport(a, b, forNs || "all", diffWorkloads(wa, wb)).join("\n")
+    })
+  const driftScreen = (app: string, forNs: string) =>
+    openText("drift", `drift(${forNs}/${app})`, async () => {
+      const raw = await kubectl(["get", "applications.argoproj.io", app, "-n", forNs, "-o", "json"], cluster() || undefined)
+      return driftReport(JSON.parse(raw)).join("\n")
+    })
+
   const sanitizer = () => {
     const forNs = effNs()
     const who = cluster() ?? info()?.context ?? "current cluster"
@@ -963,7 +1027,13 @@ export function App() {
   const runCommand = (value: string) => {
     const [head, ...rest] = value.trim().split(/\s+/)
     if (!head) return
-    const word = head.toLowerCase()
+    let word = head.toLowerCase()
+    // an alias of yours names a resource; it opens like any `:resource` and skips the "command not found" check
+    const mapped = userAliases[word]
+    if (mapped) {
+      word = kindOfGvr(mapped, (resource) => KINDS.find((k) => k.kind === resource || k.aliases.includes(resource))?.kind)
+      return openKind(word, rest[0])
+    }
     if (["q", "quit", "q!", "exit"].includes(word)) return dialog.clear()
     if (["help", "?"].includes(word)) return setPicker("commands")
     if (["themes", "theme", "skin", "skins"].includes(word)) {
@@ -971,6 +1041,21 @@ export function App() {
       return setPicker("themes")
     }
     if (["alias", "aliases", "a"].includes(word)) return push({ type: "resources" })
+    if (word === "cloud" || providerOf(word)) {
+      const which = word === "cloud" ? (providerOf(rest[0] ?? "") ?? "aws") : providerOf(word)!
+      return setCloudOpen(which)
+    }
+    if (word === "overview") return overview()
+    if (word === "gpu") return gpuScreen()
+    if (word === "warnings" || word === "warn") return warningsScreen()
+    if (word === "diff") {
+      if (rest.length < 2) return say("use `diff <context-a> <context-b> [namespace]`", true)
+      return diffScreen(rest[0]!, rest[1]!, rest[2] && rest[2] !== "all" ? rest[2] : "")
+    }
+    if (word === "drift") {
+      if (!rest[0]) return say("use `drift <application> [namespace]`", true)
+      return driftScreen(rest[0], rest[1] ?? "argocd")
+    }
     if (word === "xray") {
       const kind = XRAY_KINDS[(rest[0] ?? "po").toLowerCase()]
       if (!kind) return say(`xray shows ${[...new Set(Object.values(XRAY_KINDS))].join(", ")}`, true)
@@ -1048,6 +1133,7 @@ export function App() {
   // binding closes everything and would win otherwise. Esc steps back one
   // level — first dropping a filter or the prompt, like k9s.
   const onEscape = () => {
+          if (cloudOpen()) return
           if (picker()) return setPicker(undefined)
           if (prompt()) return setPrompt(undefined)
           const v = view()
@@ -1056,6 +1142,7 @@ export function App() {
   }
 
   const handleKey = (evt: { name?: string; sequence?: string; ctrl?: boolean; shift?: boolean; meta?: boolean; preventDefault(): void; stopPropagation(): void }) => {
+    if (cloudOpen()) return // the cloud screen on top has the keyboard
     if (picker()) return
     if (evt.name === "escape") {
       evt.preventDefault()
@@ -1157,6 +1244,12 @@ export function App() {
         }
         if (seq === "c") return copy(row.name, "Name")
       }
+    }
+
+    // your own hotkeys (hotkeys.yaml) run a command from anywhere
+    for (const h of userHotkeys) {
+      const sc = parseShortcut(h.shortCut)!
+      if (sc.ctrl ? evt.ctrl && name === sc.key.toLowerCase() : !evt.ctrl && (seq === sc.key || (sc.key >= "0" && sc.key <= "9" && evt.shift && name === sc.key))) return runCommand(h.command)
     }
 
     // Namespace hotkeys: 0 = all, 1..9 = favourites, as k9s.
@@ -1284,7 +1377,7 @@ export function App() {
   const titleParts = () => {
     const v = view()
     if (v.type === "resources") return { name: "resources", scope: effNs(), count: pickerRows().length }
-    if (v.type === "table") return { name: v.kind, scope: CLUSTER_SCOPED.has(v.kind) ? "all" : effNs(), count: rows().length, filter: filterShown(v.filter) }
+    if (v.type === "table") return { name: v.kind.split(".")[0]!, scope: CLUSTER_SCOPED.has(v.kind) ? "all" : effNs(), count: rows().length, filter: filterShown(v.filter) }
     if (v.type === "containers") return { name: "containers", scope: `${v.ns}/${v.pod}`, count: rows().length, filter: filterShown(v.filter) }
     if (v.type === "xray") return { name: `xray ${v.kind}`, scope: v.ns ?? effNs(), count: xrayLines().length, filter: filterShown(v.filter) }
     return undefined
@@ -1489,6 +1582,11 @@ export function App() {
 
   const textLine = (line: string): JSX.Element => {
     const v = view()
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift"].includes(v.name)) {
+      const { tone, text: shown } = toneOf(line)
+      const fg = tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "head" ? K9S.aqua : K9S.sky
+      return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
+    }
     if (v.type === "text" && v.name === "popeye") {
       const t = line.trimStart()
       const fg = t.startsWith("✖") ? K9S.orangeRed : t.startsWith("!") ? K9S.darkOrange : t.startsWith("✓") ? K9S.navajo : t.startsWith("·") || /^POP-\d+/.test(t) ? K9S.slate : /^[A-Z][A-Z ]+(\s|$)/.test(line) && !line.startsWith(" ") ? K9S.aqua : line.startsWith("  ") && !line.startsWith("   ") ? K9S.white : K9S.sky
@@ -1545,10 +1643,17 @@ export function App() {
       "<esc>      Back/Clear",
       "<:ctx>     Pick cluster (:ctx name)",
       "<:cmd>     Command mode",
+      "<:cloud>   AWS / :gcp / :azure: accounts and services (i imports a cluster)",
       "<:pf>      Port-forwards running (pick one to stop)",
       "<:xray>    X-ray tree: dp sts ds rs job cj svc po (:xray dp)",
       "<:pulse>   Cluster at a glance",
       "<:popeye>  Sanitizer: what is broken or risky",
+      "<:overview> Every cluster in the kubeconfig",
+      "<:warnings> Warning events, merged",
+      "<:gpu>     GPU capacity and holders",
+      "<:diff>    :diff <ctx-a> <ctx-b> [ns]",
+      "<:drift>   :drift <argo-app> [ns]",
+      "<:argo>    Argo CD applications (:isvc: KServe)",
       "<ctrl-b>   Bookmark this view (:bm lists them)",
       "<:plugins> Plugins loaded",
       "<*>        Fold / unfold everything (x-ray)",
@@ -1608,6 +1713,7 @@ export function App() {
       ...kinds.filter((k) => k.category === "Cluster"),
     ]
     const saved: PickerItem<string>[] = loadBookmarks().map((b, i) => ({ title: `${b.context} › ${b.namespace} › ${b.view}`, footer: "★", value: `bm:${i}`, category: "Bookmarks" }))
+    const mine: PickerItem<string>[] = userHotkeys.map((h) => ({ title: h.description, footer: h.shortCut.toLowerCase(), value: h.command, category: "Your hotkeys" }))
     const screens: PickerItem<string>[] = [
       { title: "Pulse: the cluster at a glance", footer: ":pulse", value: "pulse", category: "Screens" },
       { title: "X-ray: deployments", footer: ":xray dp", value: "xray dp", category: "Screens" },
@@ -1616,23 +1722,32 @@ export function App() {
       { title: "X-ray: daemonsets", footer: ":xray ds", value: "xray ds", category: "Screens" },
       { title: "X-ray: services", footer: ":xray svc", value: "xray svc", category: "Screens" },
       { title: "X-ray: cronjobs", footer: ":xray cj", value: "xray cj", category: "Screens" },
+      { title: "Overview: every cluster in the kubeconfig", footer: ":overview", value: "overview", category: "Screens" },
+      { title: "Warnings: events merged by object and reason", footer: ":warnings", value: "warnings", category: "Screens" },
+      { title: "GPU: capacity per node and who holds it", footer: ":gpu", value: "gpu", category: "Screens" },
+      { title: "Argo CD applications", footer: ":argo", value: "argo", category: "Screens" },
+      { title: "KServe inference services", footer: ":isvc", value: "isvc", category: "Screens" },
       { title: "Sanitizer: what is broken or risky", footer: ":popeye", value: "popeye", category: "Screens" },
       { title: "Port-forwards running", footer: ":pf", value: "pf", category: "Screens" },
       { title: "Bookmarks", footer: ":bm", value: "bm", category: "Screens" },
       { title: "Plugins", footer: ":plugins", value: "plugins", category: "Screens" },
+      { title: "Cloud: AWS accounts, regions, services", footer: ":cloud", value: "cloud", category: "Cloud" },
+      { title: "Cloud: Google Cloud", footer: ":gcp", value: "gcp", category: "Cloud" },
+      { title: "Cloud: Azure", footer: ":azure", value: "azure", category: "Cloud" },
     ]
     const app: PickerItem<string>[] = [
       { title: "Themes and k9s skins", footer: ":theme", value: "theme", category: "App" },
       { title: "All keys", footer: "?", value: "help", category: "App" },
       { title: "Quit", footer: ":q", value: "q", category: "App" },
     ]
-    return [...saved, ...clusterItems, ...kinds.filter((k) => k.category === "Resources"), ...screens, ...app]
+    return [...saved, ...mine, ...clusterItems, ...kinds.filter((k) => k.category === "Resources"), ...screens, ...app]
   }
   const commandPalette = (): JSX.Element => (
     <Picker
       title="Go to"
       placeholder="Type a resource, a cluster, or a command"
       items={commandItemsList()}
+      preferRaw={(query) => Object.hasOwn(userAliases, query.trim().toLowerCase())}
       onClose={() => setPicker(undefined)}
       onRaw={(query) => {
         setPicker(undefined)
@@ -1900,6 +2015,11 @@ export function App() {
       <Show when={picker() === "ports" && forwardTo()}>{portsPicker()}</Show>
       <Show when={picker() === "forwards"}>{forwardsPicker()}</Show>
       <Show when={picker() === "bookmarks"}>{bookmarksPicker()}</Show>
+      <Show when={cloudOpen()}>
+        <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>
+          <CloudK9s initial={cloudOpen()} onClose={() => setCloudOpen(undefined)} />
+        </box>
+      </Show>
       <Show when={popup()}>
         <box
           position="absolute"

@@ -36,6 +36,8 @@ export function Picker<T>(props: {
   onClose: () => void
   /** Enter with text nothing matches, or text with arguments: hand the raw query back */
   onRaw?: (query: string) => void
+  /** a typed word that must run as typed even when the list has a looser match (an alias of your own) */
+  preferRaw?: (query: string) => boolean
   /** called as the highlight moves (a live preview) */
   onMove?: (item: PickerItem<T>) => void
 }) {
@@ -85,7 +87,7 @@ export function Picker<T>(props: {
     if (evt.name === "return") {
       const q = query().trim()
       const item = filtered()[index()]
-      if (props.onRaw && q && (!item || /\s/.test(q))) return props.onRaw(q)
+      if (props.onRaw && q && (!item || /\s/.test(q) || props.preferRaw?.(q))) return props.onRaw(q)
       return item && props.onSelect(item)
     }
     if (evt.name === "down" || (evt.ctrl && evt.name === "n") || (evt.name === "tab" && !evt.shift)) return move(index() + 1)

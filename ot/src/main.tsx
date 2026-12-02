@@ -13,6 +13,7 @@ if (arg === "help" || arg === "--help" || arg === "-h") {
   console.log(`helmsman v${VERSION.replace(/^v/, "")} - a terminal UI for Kubernetes (hm)
 
 usage: helmsman            open the browser on your current kubeconfig
+       helmsman --context <name> -n <namespace> -c <resource>   open that place directly
        helmsman init       import your clusters (local, EKS, GKE, AKS) into the kubeconfig
        helmsman doctor     check what helmsman needs
        helmsman version    print the version
@@ -29,6 +30,15 @@ if (arg === "init" || arg === "doctor") {
     process.exit(0)
   }
   process.exit(await (arg === "init" ? runInit(rest) : runDoctor(rest)))
+}
+
+// flags that open a place directly; anything else is an error instead of being silently ignored
+try {
+  const { parseLaunch } = await import("./launch")
+  parseLaunch(process.argv.slice(2))
+} catch (error) {
+  console.error(`error: ${(error as Error).message}`)
+  process.exit(2)
 }
 
 const { render } = await import("@opentui/solid")

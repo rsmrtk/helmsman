@@ -71,6 +71,9 @@ export const KINDS: KindDef[] = [
   { kind: "customresourcedefinitions", title: "CustomResourceDefinitions", aliases: ["crd", "crds", "customresourcedefinition", "customresourcedefinitions"] },
   // Not a kubectl kind: the kubeconfig's clusters, shown before any pod list.
   { kind: "contexts", title: "Contexts", aliases: ["ctx", "context", "contexts", "cluster", "clusters"] },
+  // CRDs most clusters here have: Argo CD applications and KServe inference services
+  { kind: "applications.argoproj.io", title: "Argo CD Applications", aliases: ["argo", "app", "apps", "application", "applications", "argoapp"] },
+  { kind: "inferenceservices.serving.kserve.io", title: "KServe InferenceServices", aliases: ["isvc", "inferenceservice", "inferenceservices"] },
 ]
 
 // The first 14 are what the namespace-level menu offers (naki's NAMESPACED_KINDS).
@@ -274,7 +277,7 @@ export function didYouMean(typed: string, known: string[]): string | undefined {
 }
 
 export function knownCommands(): string[] {
-  return [...KINDS.flatMap((item) => [item.kind, ...item.aliases]), "quit", "help", "ctx", "xray", "pulse", "popeye", "bookmarks", "pf", "plugins", "theme"]
+  return [...KINDS.flatMap((item) => [item.kind, ...item.aliases]), "quit", "help", "ctx", "overview", "diff", "gpu", "drift", "warnings", "warn", "cloud", "aws", "gcp", "azure", "xray", "pulse", "popeye", "bookmarks", "pf", "plugins", "theme"]
 }
 
 // An ARN is long and says little: keep the name after `cluster/` (or the last path segment) and cut anything still

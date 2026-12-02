@@ -30,7 +30,7 @@ describe("init targets", () => {
     expect(() => parseInitTargets(["foo"])).toThrow(/unknown target "foo": use all, local, aws, gcp, azure/)
   })
   test("flags", () => {
-    expect(parseInitArgs(["aws", "--region", "eu-north-1,us-east-1", "--dry-run"])).toEqual({ targets: ["aws"], regions: ["eu-north-1", "us-east-1"], dryRun: true })
+    expect(parseInitArgs(["aws", "--region", "eu-north-1,us-east-1", "--dry-run"])).toEqual({ targets: ["aws"], regions: ["eu-north-1", "us-east-1"], dryRun: true, noAnim: false })
     expect(() => parseInitArgs(["--nope"])).toThrow()
   })
 })
@@ -87,5 +87,29 @@ describe("cloud identity and errors", () => {
     expect(explain("gcp", "SERVICE_DISABLED", "p1").hint).toContain("--project p1")
     expect(explain("azure", "Please run 'az login'").reason).toBe("not signed in to Azure")
     expect(explain("aws", "aws is not installed").hint).toContain("brew install awscli")
+  })
+})
+
+import { THEMES, logoWidth, renderLogo } from "./anim"
+
+describe("init animation", () => {
+  test("every logo has rows of one width, and a frame keeps the letters while it recolours them", () => {
+    for (const target of Object.keys(THEMES)) {
+      const plain = renderLogo(target, 0, false, false)
+      const widths = new Set(plain.map((row) => [...row.slice(2)].length))
+      expect(widths.size, target).toBe(1)
+      expect([...widths][0]).toBe(logoWidth(target))
+      const a = renderLogo(target, 3, false)
+      const b = renderLogo(target, 40, false)
+      expect(a.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""))).toEqual(b.map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")))
+      expect(a.join("")).not.toBe(b.join("")) // the colours moved
+    }
+  })
+  test("the resting frame is flat: the same at any time", () => {
+    expect(renderLogo("aws", 1, true)).toEqual(renderLogo("aws", 99, true))
+  })
+  test("--no-animation is read", () => {
+    expect(parseInitArgs(["local", "--no-animation"]).noAnim).toBe(true)
+    expect(parseInitArgs(["local"]).noAnim).toBe(false)
   })
 })

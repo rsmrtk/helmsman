@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, renameSync, existsSync } from "node:fs"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
+import { animatedStage } from "./anim"
 import {
   PROVIDER_TITLE, c, cliOf, contextExists, currentContext, defaultKubeconfigPath, explain, identityOf, onPath, restoreContext, runCLI, truncate, whoami,
   type Provider,
@@ -33,9 +34,11 @@ Examples:
   helmsman init                          same as: helmsman init all
   helmsman init local                    only this machine and this project
   helmsman init aws --region eu-north-1  only EKS, in that region
-  helmsman init all --dry-run            show what would be imported`
+  helmsman init all --dry-run            show what would be imported
+  helmsman init demo                     play the logo animations, contact nothing
+  --no-animation  plain text (also HELMSMAN_NO_ANIM=1)`
 
-export type InitOptions = { targets: string[]; regions: string[]; dryRun: boolean }
+export type InitOptions = { targets: string[]; regions: string[]; dryRun: boolean; noAnim: boolean }
 
 // The ordered, de-duplicated targets to run. "all" and no arguments mean every target, always local, aws, gcp, azure.
 export function parseInitTargets(args: string[]): string[] {
@@ -54,10 +57,11 @@ export function parseInitArgs(argv: string[]): InitOptions {
   const regions: string[] = []
   const targets: string[] = []
   let dryRun = false
+  let noAnim = false
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === "--dry-run") dryRun = true
-    else if (arg === "--no-animation") continue
+    else if (arg === "--no-animation") noAnim = true
     else if (arg === "--region") {
       const value = argv[++i]
       if (!value) throw new Error("--region needs a value")
@@ -66,7 +70,7 @@ export function parseInitArgs(argv: string[]): InitOptions {
     else if (arg.startsWith("-")) throw new Error(`unknown flag ${arg}`)
     else targets.push(arg)
   }
-  return { targets: parseInitTargets(targets), regions: regions.filter(Boolean), dryRun }
+  return { targets: parseInitTargets(targets), regions: regions.filter(Boolean), dryRun, noAnim }
 }
 
 // ---- output ---------------------------------------------------------------------------------------------------------
@@ -78,8 +82,11 @@ class Out {
   imported = 0
   problems = 0
   present = 0
-  print = (line = "") => process.stdout.write(line + "\n")
-  stage = (title: string) => this.print(` ${c.blue(title)}`)
+  // while a logo animates, lines wait here and are written under it
+  sink: string[] | undefined
+  statusFn: (message: string) => void = () => {}
+  print = (line = "") => (this.sink ? void this.sink.push(line) : void process.stdout.write(line + "\n"))
+  status = (message: string) => this.statusFn(message)
   ok = (name: string, detail: string) => this.print(`   ${c.green("✓")} ${label(name)} ${detail}`)
   skip = (name: string, detail: string) => this.print(`   ${c.amber("–")} ${label(name)} ${c.dim(detail)}`)
   fail = (name: string, detail: string) => this.print(`   ${c.red("✖")} ${label(name)} ${detail}`)
@@ -132,6 +139,7 @@ async function awsRegions(flags: string[]): Promise<string[]> {
 
 async function initProvider(out: Out, p: Provider, o: InitOptions) {
   let who: string
+  out.status("checking your sign-in…")
   try {
     who = await whoami(p)
   } catch (error) {
@@ -158,6 +166,7 @@ async function initProvider(out: Out, p: Provider, o: InitOptions) {
   for (const region of regions) {
     const where = region || service
     let rows: ClusterRow[]
+    out.status(`listing ${service} clusters${region ? ` in ${region}` : ""}…`)
     try {
       rows = await listClusters(p, region)
     } catch (error) {
@@ -176,6 +185,7 @@ async function initProvider(out: Out, p: Provider, o: InitOptions) {
           out.would(name, `${cli} ${args.join(" ")}`)
           continue
         }
+        out.status(`importing ${name}…`)
         await runCLI(cli, args)
         out.added(name)
         out.imported++
@@ -355,6 +365,7 @@ async function initLocal(out: Out, o: InitOptions) {
   const dst = defaultKubeconfigPath()
   let found = false
   const { root, inRepo } = projectRoot()
+  out.status(`looking for kubeconfig files in ${path.basename(root)}…`)
   for (const file of findProjectKubeconfigs(root, inRepo)) {
     found = true
     const rel = path.relative(root, file) || file
@@ -376,6 +387,7 @@ async function initLocal(out: Out, o: InitOptions) {
   for (const tool of LOCAL_TOOLS) {
     if (!onPath(tool.cli)) continue
     let names: string[]
+    out.status(`listing ${tool.cli} clusters…`)
     try {
       names = await tool.list()
     } catch (error) {
@@ -413,7 +425,21 @@ async function initLocal(out: Out, o: InitOptions) {
 
 // ---- the command ------------------------------------------------------------------------------------------------------
 
+// `helmsman init demo`: every logo moves for a moment, nothing is contacted
+async function runDemo(argv: string[]): Promise<number> {
+  const noAnim = argv.includes("--no-animation")
+  for (const target of EVERY) {
+    await animatedStage(target, noAnim, (line) => console.log(line), async (stage) => {
+      stage.status("this is only a demo: nothing is contacted")
+      await new Promise((resolve) => setTimeout(resolve, noAnim ? 0 : 1500))
+    })
+    console.log()
+  }
+  return 0
+}
+
 export async function runInit(argv: string[]): Promise<number> {
+  if (argv[0] === "demo") return runDemo(argv.slice(1))
   let o: InitOptions
   try {
     o = parseInitArgs(argv)
@@ -427,9 +453,18 @@ export async function runInit(argv: string[]): Promise<number> {
   out.blank()
   const prev = await currentContext()
   for (const target of o.targets) {
-    out.stage(target === "local" ? "Kubernetes (this machine)" : PROVIDER_TITLE[target]!)
-    if (target === "local") await initLocal(out, o)
-    else await initProvider(out, target as Provider, o)
+    await animatedStage(target, o.noAnim, (line) => out.print(line), async (stage) => {
+      if (stage.animated) {
+        out.sink = stage.held
+        out.statusFn = stage.status
+      }
+      if (target === "local") await initLocal(out, o)
+      else await initProvider(out, target as Provider, o)
+    })
+    const held = out.sink
+    out.sink = undefined
+    out.statusFn = () => {}
+    held?.forEach((line) => out.print(line))
     out.blank()
   }
   if (!o.dryRun) {

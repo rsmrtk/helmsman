@@ -2,6 +2,7 @@ import { useRenderer } from "@opentui/solid"
 import { spawn } from "node:child_process"
 import type { CliRenderer } from "@opentui/core"
 import { kube } from "./kube"
+import { cloud } from "./cloud-data"
 import { theme } from "./theme"
 
 // The few services the pages ask their host for. hm is the host now, so these are small and local.
@@ -11,7 +12,7 @@ declare const HM_VERSION: string | undefined
 export const VERSION: string = typeof HM_VERSION === "string" ? HM_VERSION : "2.0.0-dev"
 
 export function useSDK() {
-  return { client: { experimental: { kube } } }
+  return { client: { experimental: { kube, cloud } } }
 }
 
 export function useTheme() {

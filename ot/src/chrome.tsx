@@ -55,6 +55,12 @@ export function headerLine(input: {
   canGoBack: boolean
   onBack: () => void
   onTheme: () => void
+  /** the chip at the left of the second row; "helmsman" for clusters, "aws" for /cloud */
+  name?: string
+  /** second row: plain text instead of the CPU / MEM bars (used where there is no cluster load) */
+  subline?: string
+  /** replaces the `k8s <version>` text */
+  detail?: string
 }): JSX.Element {
   const centred = (text: string) => " ".repeat(Math.max(0, Math.floor((input.width - text.length) / 2)))
   // Row 0: a back arrow at the left and a theme button at the right, both clickable.
@@ -72,19 +78,27 @@ export function headerLine(input: {
   if (input.index === 4) return <text wrapMode="none"> </text>
 
   if (input.index === 1) {
-    const k8s = input.version ? "k8s " + input.version.replace(/-eks.*$/, "") : ""
+    const k8s = input.detail ?? (input.version ? "k8s " + input.version.replace(/-eks.*$/, "") : "")
     const mode = input.readOnly ? "read-only" : "read-write"
-    const plain = ` helmsman   ${input.context}  ${mode}   ${k8s}   v${input.app}`
+    const chip = input.name ?? "helmsman"
+    const plain = ` ${chip}   ${input.context}  ${mode}   ${k8s}   v${input.app}`
     return (
       <text wrapMode="none">
         <span>{centred(plain)}</span>
-        <span style={{ fg: K9S.black, bg: K9S.orange, bold: true }}>{" helmsman "}</span>
+        <span style={{ fg: K9S.black, bg: K9S.orange, bold: true }}>{` ${chip} `}</span>
         <span style={{ fg: K9S.white, bold: true }}>{"  " + input.context}</span>
         <span style={{ fg: input.readOnly ? K9S.darkOrange : K9S.navajo }}>{"  " + mode}</span>
         <span style={{ fg: K9S.slate }}>{"   " + k8s + "   v" + input.app}</span>
       </text>
     )
   }
+  if (input.index === 2 && input.subline !== undefined)
+    return (
+      <text wrapMode="none">
+        <span>{centred(input.subline)}</span>
+        <span style={{ fg: K9S.slate }}>{input.subline}</span>
+      </text>
+    )
   if (input.index === 2) {
     const plain = "CPU  " + "x".repeat(14) + "  100%     MEM  " + "x".repeat(14) + "  100%"
     return (
