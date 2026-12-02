@@ -13,6 +13,9 @@ import { popeyeReport } from "./popeye"
 import { CloudK9s } from "./cloud"
 import { initScreen, INIT_TARGETS } from "./cli/init"
 import { launch } from "./launch"
+import { ACTION_CLASS, audit, auditFile, effectiveMode, evaluate, loadPolicy, readAudit, verifyAudit, type Action, type Mode, type Outcome } from "./safety"
+import { assess, type Assessment } from "./blast"
+import { Confirm, type ConfirmProps } from "./confirm"
 import { click } from "./mouse"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
@@ -133,6 +136,10 @@ export function App() {
   const [pulseData, setPulseData] = createSignal<Pulse>()
   const [history, setHistory] = createSignal<{ cpu: number[]; mem: number[] }>({ cpu: [], mem: [] })
   const plugins = loadPlugins()
+  // ---- safety: mode, policy, audit ----------------------------------------------------------------------------------
+  const policy = loadPolicy()
+  const [chosenMode, setChosenMode] = createSignal<Mode | undefined>(launch.write ? "readwrite" : undefined)
+  const [confirmReq, setConfirmReq] = createSignal<ConfirmProps>()
   // your own aliases, hotkeys and column views (aliases.yaml, hotkeys.yaml, views.yaml: the k9s files)
   const userAliases = loadAliases()
   const userHotkeys = loadHotkeys().filter((h) => parseShortcut(h.shortCut))
@@ -460,6 +467,21 @@ export function App() {
   // The resource list costs fourteen kubectl calls, so it only reloads on
   // entry, on a namespace change or on ctrl-r.
   let beat = 0
+  // problems with the rules, or a record that cannot be kept, are said once at the start rather than found out at the worst moment
+  onMount(() => {
+    const problems = (policy as unknown as { problems?: string[] }).problems ?? []
+    if (problems.length) notify(`Policy: ${problems.length} problem(s), those rules are skipped. See :policy`, "error", 9000)
+    else if (policy.auditRequired) {
+      try {
+        const file = auditFile(policy)
+        void file
+        audit(file, { context: "-", action: "mode", detail: "session started", outcome: "ok", mode: modeNow().mode })
+      } catch {
+        notify(`The audit trail cannot be written (${auditFile(policy)}): changes will be refused until it can.`, "error", 9000)
+      }
+    }
+  })
+
   const timer = setInterval(() => {
     beat++
     const heavy = view().type === "xray" || view().type === "pulse"
@@ -614,6 +636,93 @@ export function App() {
 
   const kubectlArgs = (args: string[]) => [...(cluster() ? [`--context=${cluster()}`] : []), ...args]
 
+  // ---- the guard every change to a cluster goes through ----------------------------------------------------------------
+
+  const ctxName = () => cluster() ?? info()?.context ?? ""
+  const modeNow = () => effectiveMode(policy, ctxName(), chosenMode())
+  const readOnlyNow = () => modeNow().mode === "readonly"
+  const kget = (args: string[]) => kubectl([...args], cluster() || undefined).then((t) => JSON.parse(t))
+
+  type Ask = { action: Action; kind?: string; name?: string; namespace?: string; detail?: string; mutating?: boolean }
+  type Done = { ok: boolean; error?: string } | void
+
+  // Writes one line of the audit trail. False means it could not be written.
+  const record = (q: Ask, outcome: Outcome, reason?: string, ms?: number) => {
+    try {
+      audit(auditFile(policy), { context: ctxName(), namespace: q.namespace, action: q.action, kind: q.kind, name: q.name, detail: q.detail, outcome, reason, mode: modeNow().mode, ms })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  // The one road to a change: policy, then mode, then (for changes) a look at what it touches and a yes, and every step on
+  // the record. If the record cannot be kept, a change does not happen.
+  const guard = (q: Ask, impact: (() => Promise<Assessment>) | Assessment | undefined, run: () => Promise<Done> | Done, opts: { confirm?: boolean; yes?: string } = {}) =>
+    new Promise<void>((resolve) => {
+      const mutating = q.mutating ?? ACTION_CLASS[q.action] === "mutate"
+      const v = evaluate(policy, { ...q, context: ctxName(), mutating }, chosenMode())
+      if (v.verdict === "deny" || v.verdict === "readonly") {
+        record(q, v.verdict === "deny" ? "denied" : "blocked", v.reason)
+        notify(v.verdict === "deny" ? `Refused by policy: ${v.reason}` : v.reason, "error")
+        return resolve()
+      }
+      const execute = async () => {
+        if (!record(q, "approved", v.reason) && policy.auditRequired && mutating) {
+          notify(`The audit trail cannot be written (${auditFile(policy)}): the change was not made.`, "error")
+          return resolve()
+        }
+        const t0 = Date.now()
+        try {
+          const done = (await run()) ?? { ok: true }
+          record(q, done.ok ? "ok" : "error", done.error, Date.now() - t0)
+        } catch (error) {
+          record(q, "error", error instanceof Error ? error.message : String(error), Date.now() - t0)
+          notify(error instanceof Error ? error.message : String(error), "error")
+        }
+        resolve()
+      }
+      const needsYes = mutating ? v.verdict !== "allow" : v.verdict === "confirm" || opts.confirm
+      if (!needsYes) return void execute()
+      void (async () => {
+        const a = typeof impact === "function" ? await impact().catch((): Assessment => ({ level: "medium", lines: [] })) : (impact ?? { level: "medium" as const, lines: [] })
+        setConfirmReq({
+          title: `${q.action} ${q.kind ? q.kind + " " : ""}${q.namespace ? q.namespace + "/" : ""}${q.name ?? ""}`.trim(),
+          subtitle: q.detail ? `${ctxName()}  ·  ${q.detail}` : ctxName(),
+          lines: [...a.lines, ...(v.verdict === "confirm" && v.rule?.reason ? [`${MARK.warn}policy: ${v.reason}`] : [])],
+          level: a.level,
+          yes: opts.yes ?? "Yes, do it",
+          onYes: () => {
+            setConfirmReq(undefined)
+            void execute()
+          },
+          onNo: () => {
+            setConfirmReq(undefined)
+            record(q, "cancelled")
+            resolve()
+          },
+        })
+      })()
+    })
+
+  const kubectlDone = (args: string[]) =>
+    new Promise<{ ok: boolean; error?: string }>((resolve) =>
+      execFile("kubectl", kubectlArgs(args), { timeout: 120_000 }, (error, _out, stderr) => resolve(error ? { ok: false, error: (stderr || error.message).trim().split("\n")[0] } : { ok: true })),
+    )
+
+  const setMode = (next: Mode) => {
+    const q: Ask = { action: "mode", detail: `to ${next}` }
+    const lock = effectiveMode(policy, ctxName(), "readwrite")
+    if (next === "readwrite" && lock.locked) {
+      record(q, "denied", "pinned to read-only by policy")
+      return notify(`${ctxName()} is pinned to read-only by policy: it cannot be switched.`, "error")
+    }
+    if (next === "readwrite" && policy.auditRequired && !record(q, "ok", "switched to read-write")) return notify(`The audit trail cannot be written (${auditFile(policy)}): staying read-only.`, "error")
+    if (next === "readonly") record(q, "ok", "switched to read-only")
+    setChosenMode(next)
+    notify(next === "readwrite" ? "Read-write: every change asks first and is recorded. :ro goes back." : "Read-only: nothing here changes a cluster.", next === "readwrite" ? "info" : "success")
+  }
+
   // Destructive keys need a second press within five seconds: the flash line says what will happen.
   const confirmed = (what: string): boolean => {
     const pending = armed()
@@ -626,27 +735,35 @@ export function App() {
     return false
   }
 
-  const runKubectl = (args: string[], done: string) =>
-    execFile("kubectl", kubectlArgs(args), { timeout: 120_000 }, (error, _out, stderr) => {
-      if (error) return say((stderr || error.message).trim().split("\n")[0] ?? "kubectl failed", true)
-      say(done)
-      void fetchTable(view(), loadKey())
-    })
-
   const node = (row: Row, action: "cordon" | "uncordon" | "drain") => {
     if (row.name === "all") return say("Pick a node first.", true)
-    if (action === "drain") {
-      if (!confirmed(`drain node ${row.name}`)) return
-      return runKubectl(["drain", row.name, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=60s"], `Drained ${row.name}`)
-    }
-    runKubectl([action, row.name], `${action === "cordon" ? "Cordoned" : "Uncordoned"} ${row.name}`)
+    const args = action === "drain" ? ["drain", row.name, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=60s"] : [action, row.name]
+    const impact =
+      action === "drain"
+        ? () => assess("nodes", row.name, undefined, kget)
+        : { level: "low" as const, lines: [action === "cordon" ? `${MARK.muted}new pods stop being scheduled onto it; the ones running stay` : `${MARK.muted}the node accepts new pods again`] }
+    guard({ action, kind: "nodes", name: row.name, detail: `kubectl ${args.join(" ")}` }, impact, async () => {
+      const done = await kubectlDone(args)
+      if (done.ok) {
+        say(`${action === "drain" ? "Drained" : action === "cordon" ? "Cordoned" : "Uncordoned"} ${row.name}`)
+        void fetchTable(view(), loadKey())
+      } else say(done.error ?? "kubectl failed", true)
+      return done
+    }, { yes: action === "drain" ? "Yes, drain it" : "Yes" })
   }
 
   const remove = (kind: string, row: Row) => {
     const forNs = rowNs(row)
     if (kind === "secrets" || row.name === "all") return say("Not deleting that here.", true)
-    if (!confirmed(`delete ${kind} ${forNs ? `${forNs}/` : ""}${row.name}`)) return
-    runKubectl(["delete", kind, row.name, ...(forNs ? ["-n", forNs] : [])], `Deleted ${row.name}`)
+    const args = ["delete", kind, row.name, ...(forNs ? ["-n", forNs] : [])]
+    guard({ action: "delete", kind, name: row.name, namespace: forNs, detail: `kubectl ${args.join(" ")}` }, () => assess(kind, row.name, forNs, kget), async () => {
+      const done = await kubectlDone(args)
+      if (done.ok) {
+        say(`Deleted ${row.name}`)
+        void fetchTable(view(), loadKey())
+      } else say(done.error ?? "kubectl failed", true)
+      return done
+    }, { yes: "Yes, delete" })
   }
 
   const diagnose = (row: Row) => {
@@ -708,6 +825,7 @@ export function App() {
     const remotePort = remote ?? local
     if (forwards().some((f) => f.local === local)) return notify(`localhost:${local} is already forwarded here: stop it with :pf first`, "error")
     const args = [...(cluster() ? [`--context=${cluster()}`] : []), "-n", forNs, "port-forward", pod, `${local}:${remotePort}`]
+    guard({ action: "portforward", kind: "pods", name: pod, namespace: forNs, detail: `localhost:${local} to ${pod}:${remotePort}` }, undefined, () => {
     const child = spawn("kubectl", args, { stdio: ["ignore", "pipe", "pipe"] })
     let stderr = ""
     let up = false
@@ -735,6 +853,7 @@ export function App() {
       setForwards((list) => list.filter((f) => f.id !== entry.id))
       if (stopped) return
       notify(up ? `Port-forward localhost:${local} stopped: ${forwardError(stderr)}` : `Port-forward to ${pod}:${remotePort} failed: ${forwardError(stderr)}`, "error")
+    })
     })
   }
 
@@ -764,7 +883,20 @@ export function App() {
       mode === "shell"
         ? `kubectl ${target} exec -it ${row.name} -- sh -c 'command -v bash >/dev/null && exec bash || exec sh'`
         : `kubectl ${target} attach -it ${row.name}`
-    void runInteractive({ renderer, command: "sh", args: ["-c", script] }).catch((error: unknown) => say(error instanceof Error ? error.message : String(error), true))
+    guard(
+      { action: "exec", kind: "pods", name: row.name, namespace: forNs, detail: mode === "shell" ? "an interactive shell in the container" : "attach to the container's console" },
+      { level: "medium", lines: [`${MARK.warn}you get the same access the container has: anything it can reach, you can change`, `${MARK.muted}what you type inside is not recorded here; the start and end of the session are`] },
+      async () => {
+        try {
+          const code = await runInteractive({ renderer, command: "sh", args: ["-c", script] })
+          return { ok: code === 0, error: code === 0 ? undefined : `exit ${code}` }
+        } catch (error) {
+          say(error instanceof Error ? error.message : String(error), true)
+          return { ok: false, error: String((error as Error)?.message ?? error) }
+        }
+      },
+      { yes: mode === "shell" ? "Yes, open a shell" : "Yes, attach" },
+    )
   }
 
   // Opens the live object in $KUBE_EDITOR / $VISUAL / $EDITOR (nvim) via
@@ -774,19 +906,28 @@ export function App() {
     if (kind === "secrets") return say("Secret values are never shown — use describe for key names and sizes.", true)
     const forNs = rowNs(row)
     const editor = process.env.KUBE_EDITOR || process.env.VISUAL || process.env.EDITOR || "nvim"
-    void runInteractive({
-      renderer,
-      // kubectl's own "Edit cancelled, no changes made." goes to stderr and would stay in the
-      // terminal after nami exits; the editor only needs stdin and stdout.
-      command: "sh",
-      args: ["-c", 'exec kubectl "$@" 2>/dev/null', "sh", ...(cluster() ? [`--context=${cluster()}`] : []), "edit", kind, row.name, ...(forNs ? ["-n", forNs] : [])],
-      env: { KUBE_EDITOR: editor },
-    }).then(
-      (code) => {
-        if (code === 0) say(`${kind}/${row.name}: editor closed — changes (if any) applied`)
-        else say(`kubectl edit exited with code ${code}`, true)
+    guard(
+      { action: "edit", kind, name: row.name, namespace: forNs, detail: `kubectl edit ${kind} ${row.name}` },
+      { level: "medium", lines: [`${MARK.warn}opens the live object in ${editor}: whatever you save is applied to the cluster at once`, `${MARK.muted}:q! leaves it unchanged`] },
+      async () => {
+        try {
+          const code = await runInteractive({
+            renderer,
+            // kubectl's own "Edit cancelled, no changes made." goes to stderr and would stay in the terminal after hm exits;
+            // the editor only needs stdin and stdout.
+            command: "sh",
+            args: ["-c", 'exec kubectl "$@" 2>/dev/null', "sh", ...(cluster() ? [`--context=${cluster()}`] : []), "edit", kind, row.name, ...(forNs ? ["-n", forNs] : [])],
+            env: { KUBE_EDITOR: editor },
+          })
+          if (code === 0) say(`${kind}/${row.name}: editor closed: changes (if any) applied`)
+          else say(`kubectl edit exited with code ${code}`, true)
+          return { ok: code === 0, error: code === 0 ? undefined : `exit ${code}` }
+        } catch (error) {
+          say(String((error as Error)?.message ?? error), true)
+          return { ok: false, error: String((error as Error)?.message ?? error) }
+        }
       },
-      (error) => say(String(error?.message ?? error), true),
+      { yes: "Yes, open the editor" },
     )
   }
 
@@ -862,9 +1003,50 @@ export function App() {
   // kubeconfig, so it runs once, and the contexts list is read again when it finishes.
   const runInit = (targets: string[], dry: boolean) =>
     openText("init", `init(${targets.length ? targets.join(" ") : "all"}${dry ? " · dry run" : ""})`, async () => {
-      const lines = await initScreen(targets, dry)
-      if (!dry) void sdk.client.experimental.kube.contexts()
-      return lines.join("\n")
+      if (dry) return (await initScreen(targets, true)).join("\n")
+      let text = ""
+      await guard({ action: "import", name: targets.join(" ") || "all", detail: "clusters into the kubeconfig" }, undefined, async () => {
+        text = (await initScreen(targets, false)).join("\n")
+        void sdk.client.experimental.kube.contexts()
+        return { ok: true }
+      })
+      return text || `${MARK.warn}nothing was imported: see the message in the corner, and :audit`
+    })
+
+  // ---- :audit and :policy --------------------------------------------------------------------------------------------
+
+  const auditScreen = () =>
+    openText("audit", "audit", async () => {
+      const file = auditFile(policy)
+      const check = verifyAudit(file)
+      const entries = readAudit(file, 300).reverse()
+      const head = check.ok ? `${MARK.ok}${check.entries} entries, the chain is intact   ${file}` : `${MARK.error}THE TRAIL WAS ALTERED at line ${check.brokenAt}: ${check.reason}   ${file}`
+      if (!entries.length) return [head, "", `${MARK.muted}nothing recorded yet`].join("\n")
+      const tone = (o: string) => (o === "ok" ? MARK.ok : o === "error" || o === "denied" ? MARK.error : o === "blocked" || o === "cancelled" ? MARK.warn : MARK.muted)
+      return [
+        head,
+        "",
+        `${MARK.head}${"TIME".padEnd(20)}${"OUTCOME".padEnd(11)}${"ACTION".padEnd(13)}${"CONTEXT".padEnd(18)}TARGET`,
+        ...entries.map((e) => `${tone(e.outcome)}${e.ts.slice(5, 19).replace("T", " ").padEnd(20)}${e.outcome.padEnd(11)}${e.action.padEnd(13)}${e.context.slice(0, 16).padEnd(18)}${[e.namespace, e.kind, e.name].filter(Boolean).join("/")}${e.reason ? `   ${e.reason}` : ""}`),
+      ].join("\n")
+    })
+  const policyScreen = () =>
+    openText("policy", "policy", async () => {
+      const problems = (policy as unknown as { problems?: string[] }).problems ?? []
+      const out = [
+        `${MARK.head}mode now: ${modeNow().mode}${modeNow().locked ? " (pinned by policy)" : ""}   default: ${policy.defaultMode}   audit required: ${policy.auditRequired ? "yes" : "no"}`,
+        `${MARK.muted}audit trail: ${auditFile(policy)}`,
+        `${MARK.muted}policy files: ${policy.sources.length ? policy.sources.join(", ") : "none (built-in defaults: read-only, every change asks)"}`,
+        "",
+      ]
+      for (const m of policy.modes) out.push(`${MARK.head}mode      ${m.context.join(",") || "*"} → ${m.mode}${m.locked ? " (locked)" : ""}   ${m.source}`)
+      for (const r of policy.rules) {
+        const m = r.match
+        const what = Object.entries(m).filter(([, v]) => v && (v as string[]).length).map(([k, v]) => `${k}=${(v as string[]).join("|")}`).join(" ")
+        out.push(`${r.effect === "deny" ? MARK.error : r.effect === "confirm" ? MARK.warn : MARK.ok}${r.effect.padEnd(8)}  ${what || "everything"}${r.reason ? `   (${r.reason})` : ""}   ${r.source}`)
+      }
+      for (const problem of problems) out.push("", `${MARK.warn}${problem}`)
+      return out.join("\n")
     })
 
   // ---- whole-cluster and multi-cluster reports (text screens) -----------------------------------------------------
@@ -998,16 +1180,30 @@ export function App() {
     }
     const command = expandVars(p.command, vars, columns)
     const args = p.args.map((a) => expandVars(a, vars, columns))
-    if ((p.confirm || p.dangerous) && !confirmed(`${p.description} ${row.name}`)) return
-    if (p.background) {
-      const child = spawn(command, args, { stdio: "ignore", detached: true })
-      child.on("error", (error) => notify(`${p.description}: ${error.message}`, "error"))
-      child.unref()
-      return notify(`Started  ${p.description}  ${row.name}`, "success")
-    }
-    void runInteractive({ renderer, command, args }).then(
-      (code) => code && notify(`${p.description} exited with code ${code}`, "error"),
-      (error: unknown) => notify(`${p.description}: ${error instanceof Error ? error.message : String(error)}`, "error"),
+    // a plugin marked dangerous is a change (hidden in read-only, as in k9s); any plugin is recorded with its command line
+    guard(
+      { action: "plugin", kind, name: row.name, namespace: rowNs(row), detail: `${p.name}: ${command} ${args.join(" ")}`.slice(0, 300), mutating: p.dangerous },
+      { level: p.dangerous ? "high" : "medium", lines: [`${MARK.warn}runs: ${command} ${args.join(" ")}`, ...(p.dangerous ? [`${MARK.error}the plugin says it is dangerous`] : [])] },
+      () => {
+        if (p.background) {
+          const child = spawn(command, args, { stdio: "ignore", detached: true })
+          child.on("error", (error) => notify(`${p.description}: ${error.message}`, "error"))
+          child.unref()
+          notify(`Started  ${p.description}  ${row.name}`, "success")
+          return { ok: true }
+        }
+        return runInteractive({ renderer, command, args }).then(
+          (code) => {
+            if (code) notify(`${p.description} exited with code ${code}`, "error")
+            return { ok: !code, error: code ? `exit ${code}` : undefined }
+          },
+          (error: unknown) => {
+            notify(`${p.description}: ${error instanceof Error ? error.message : String(error)}`, "error")
+            return { ok: false, error: String((error as Error)?.message ?? error) }
+          },
+        )
+      },
+      { confirm: p.confirm, yes: "Yes, run it" },
     )
   }
   const showPlugins = () => {
@@ -1092,6 +1288,11 @@ export function App() {
       const which = word === "cloud" ? (providerOf(rest[0] ?? "") ?? "aws") : providerOf(word)!
       return setCloudOpen(which)
     }
+    if (word === "rw" || word === "readwrite") return setMode("readwrite")
+    if (word === "ro" || word === "readonly") return setMode("readonly")
+    if (word === "mode") return notify(`${ctxName() || "this cluster"}: ${modeNow().mode}${modeNow().locked ? " (pinned by policy)" : ""}`, "info")
+    if (word === "audit") return auditScreen()
+    if (word === "policy") return policyScreen()
     if (word === "overview") return overview()
     if (word === "gpu") return gpuScreen()
     if (word === "warnings" || word === "warn") return warningsScreen()
@@ -1180,7 +1381,7 @@ export function App() {
   // binding closes everything and would win otherwise. Esc steps back one
   // level — first dropping a filter or the prompt, like k9s.
   const onEscape = () => {
-          if (cloudOpen()) return
+          if (cloudOpen() || confirmReq()) return
           if (picker()) return setPicker(undefined)
           if (prompt()) return setPrompt(undefined)
           const v = view()
@@ -1189,7 +1390,7 @@ export function App() {
   }
 
   const handleKey = (evt: { name?: string; sequence?: string; ctrl?: boolean; shift?: boolean; meta?: boolean; preventDefault(): void; stopPropagation(): void }) => {
-    if (cloudOpen()) return // the cloud screen on top has the keyboard
+    if (cloudOpen() || confirmReq()) return // the cloud screen or the confirmation on top has the keyboard
     if (picker()) return
     if (evt.name === "escape") {
       evt.preventDefault()
@@ -1404,7 +1605,8 @@ export function App() {
       index,
       width: W(),
       context: shortenValue(i?.context ?? "…"),
-      readOnly: true,
+      readOnly: readOnlyNow(),
+      modeText: modeNow().locked ? "read-only (policy)" : undefined,
       version: i?.version ?? "",
       cpu: load()?.cpu,
       mem: load()?.mem,
@@ -1631,7 +1833,7 @@ export function App() {
 
   const textLine = (line: string): JSX.Element => {
     const v = view()
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init"].includes(v.name)) {
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "head" ? K9S.aqua : K9S.sky
       return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
@@ -1692,6 +1894,9 @@ export function App() {
       "<esc>      Back/Clear",
       "<:ctx>     Pick cluster (:ctx name)",
       "<:cmd>     Command mode",
+      "<:rw>      Allow changes (:ro back). Every change asks first and is recorded",
+      "<:audit>   The record of every action, with a check that it was not altered",
+      "<:policy>  The rules in force: mode, locks, allow / confirm / deny",
       "<:init>    Import clusters (local, EKS, GKE, AKS); :init aws, :init dry",
       "<:cloud>   AWS / :gcp / :azure: accounts and services (i imports a cluster)",
       "<:pf>      Port-forwards running (pick one to stop)",
@@ -1779,6 +1984,10 @@ export function App() {
       { title: "KServe inference services", footer: ":isvc", value: "isvc", category: "Screens" },
       { title: "Sanitizer: what is broken or risky", footer: ":popeye", value: "popeye", category: "Screens" },
       { title: "Port-forwards running", footer: ":pf", value: "pf", category: "Screens" },
+      { title: "Allow changes (read-write)", footer: ":rw", value: "rw", category: "Safety" },
+      { title: "Back to read-only", footer: ":ro", value: "ro", category: "Safety" },
+      { title: "Audit trail: every action, checked for tampering", footer: ":audit", value: "audit", category: "Safety" },
+      { title: "Policy: the rules in force", footer: ":policy", value: "policy", category: "Safety" },
       { title: "Bookmarks", footer: ":bm", value: "bm", category: "Screens" },
       { title: "Plugins", footer: ":plugins", value: "plugins", category: "Screens" },
       { title: "Import clusters into the kubeconfig (init)", footer: ":init", value: "init", category: "Cloud" },
@@ -1798,7 +2007,7 @@ export function App() {
       title="Go to"
       placeholder="Type a resource, a cluster, or a command"
       items={commandItemsList()}
-      preferRaw={(query) => Object.hasOwn(userAliases, query.trim().toLowerCase())}
+      preferRaw={(query) => Object.hasOwn(userAliases, query.trim().toLowerCase()) || knownCommands().includes(query.trim().toLowerCase())}
       onClose={() => setPicker(undefined)}
       onRaw={(query) => {
         setPicker(undefined)
@@ -2089,6 +2298,7 @@ export function App() {
       <Show when={picker() === "ports" && forwardTo()}>{untrack(portsPicker)}</Show>
       <Show when={picker() === "forwards"}>{untrack(forwardsPicker)}</Show>
       <Show when={picker() === "bookmarks"}>{untrack(bookmarksPicker)}</Show>
+      <Show when={confirmReq()}>{untrack(() => <Confirm {...confirmReq()!} />)}</Show>
       <Show when={picker() === "init"}>{untrack(initPicker)}</Show>
       <Show when={cloudOpen()}>
         <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>

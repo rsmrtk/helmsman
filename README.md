@@ -183,6 +183,33 @@ Everything works from the keyboard and from the mouse, through the same code: cl
 a pop-up (or outside it to close), click a column header to sort (again to reverse), click an earlier crumb at the bottom to
 go back to that screen, `‹ back` and `◐ theme` at the top, the wheel to scroll, and a corner pop-up to dismiss it.
 
+#### Safety: read-only by default, a policy, and a record of everything
+
+helmsman 2.3 starts **read-only**: nothing that changes a cluster (delete, drain, cordon, edit, a shell, a dangerous plugin)
+runs until you switch with `:rw` (`:ro` goes back, `--write` starts in read-write). Even then every change shows what it
+will touch (what comes back by itself, which service loses its endpoint, which pods are lost for good, which budget blocks
+a drain) and asks; when the impact is high the answer starts on *Cancel*.
+
+Rules live in `~/.config/hm/policy.yaml`, and an organisation can put `/etc/hm/policy.yaml` beside it, which the user's file
+cannot loosen (a deny always wins):
+
+```yaml
+default_mode: readonly
+modes:
+  - {context: "*prod*", mode: readonly, locked: true}   # cannot be switched to read-write
+rules:
+  - match: {action: exec}                  # delete drain cordon uncordon edit exec plugin portforward import
+    effect: deny                           # deny | confirm | allow
+    reason: no shells on managed clusters
+  - match: {action: delete, namespace: "kube-*"}
+    effect: deny
+audit: {required: true}                    # a change is refused when the record cannot be written
+```
+
+Every attempt (allowed, refused, cancelled, finished) is appended to `~/.local/state/hm/audit.jsonl`: who, host, cluster,
+what, the verdict and why. Each line carries the hash of the one before it, so an edited or removed line is detected.
+`:audit` shows the trail and checks it, `:policy` shows the rules in force. Both also exist inside nami.
+
 | Screen / key | What it does |
 | --- | --- |
 | `:xray dp` (`sts` `ds` `rs` `job` `cj` `svc` `po`) | a tree of what a kind owns and uses: namespace, workload, replica set, pod, containers, with the config maps, secrets, claims and service account each pod refers to. A failing pod colours every ancestor. Enter / `Space` fold, `*` folds everything, `d` `y` `l` act on the node |
@@ -199,6 +226,7 @@ go back to that screen, `‹ back` and `◐ theme` at the top, the wheel to scro
 | `:warnings` (`:warn`) | Warning events merged by object and reason, most repeated first |
 | `:drift <argo-app> [ns]` | which resources of an Argo CD application differ from git, worst first |
 | `:argo` (`:app`), `:isvc` | Argo CD applications, KServe inference services |
+| `:rw` / `:ro`, `:audit`, `:policy` | switch the mode, read the record of every action (checked for tampering), see the rules in force |
 | `:cloud`, `:aws`, `:gcp`, `:azure` | accounts and services of the three clouds. AWS regions: keys `0`-`5`, and `6` opens the list of every region. `L` signs in, `i` on an EKS / GKE / AKS row imports it into the kubeconfig |
 | `~/.config/hm/aliases.yaml`, `hotkeys.yaml`, `views.yaml` | your own aliases, hotkeys and column views, in k9s's format (k9s's own folder is read too) |
 | `helmsman --context <name> -n <ns> -c <resource>` | start in that place instead of the cluster picker |

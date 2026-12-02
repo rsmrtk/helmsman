@@ -1,7 +1,7 @@
 // How helmsman was started: `helmsman --context prod -n web -c pods` opens that cluster, namespace and resource directly
 // instead of the cluster picker.
 
-export type Launch = { context?: string; namespace?: string; command?: string }
+export type Launch = { context?: string; namespace?: string; command?: string; write?: boolean }
 
 export function parseLaunch(argv: string[]): Launch {
   const out: Launch = {}
@@ -16,6 +16,7 @@ export function parseLaunch(argv: string[]): Launch {
     if (arg === "--context" || arg.startsWith("--context=")) out.context = eq ?? value()
     else if (arg === "-n" || arg === "--namespace" || arg.startsWith("--namespace=")) out.namespace = eq ?? value()
     else if (arg === "-c" || arg === "--command" || arg.startsWith("--command=")) out.command = eq ?? value()
+    else if (arg === "--write" || arg === "--readwrite") out.write = true
     else if (arg === "--readonly" || arg === "--headless") continue
     else throw new Error(`unknown flag ${arg}: try helmsman --help`)
   }

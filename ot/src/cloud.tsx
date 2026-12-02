@@ -21,6 +21,7 @@ import { Picker, type PickerItem } from "./picker"
 import { themeNames, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, runInteractive, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
 import { click } from "./mouse"
+import { audit, auditFile, loadPolicy } from "./safety"
 import { PROVIDERS, cliFor, importCommand, providerOf, runImport, type Provider } from "./cloud-data"
 
 // /cloud: the same page as the cluster browser (hm), with AWS names instead of Kubernetes ones: services rather than
@@ -297,6 +298,13 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
       const project = provider() === "gcp" ? (info()?.region ?? "") : ""
       const [cli, args] = importCommand(provider(), row, region() || (info()?.region ?? ""), project)
       say(`Importing ${row.name}…`)
+      // recorded like every other change to what hm can reach; if the record cannot be kept, nothing is imported
+      const policy = loadPolicy()
+      try {
+        audit(auditFile(policy), { context: info()?.account ?? provider(), action: "import", kind: provider(), name: row.name, detail: `${cli} ${args.join(" ")}`.slice(0, 300), outcome: "approved" })
+      } catch {
+        if (policy.auditRequired) return say(`The audit trail cannot be written (${auditFile(policy)}): nothing was imported.`, true)
+      }
       await runImport(cli, args)
       say(`Imported ${row.name} into your kubeconfig: open it from :ctx`)
     } catch (error) {

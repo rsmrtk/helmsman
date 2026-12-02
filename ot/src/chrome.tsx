@@ -48,6 +48,8 @@ export function headerLine(input: {
   width: number
   context: string
   readOnly: boolean
+  /** what to show for the mode when it is more than read-only / read-write, e.g. "read-only (policy)" */
+  modeText?: string
   version: string
   cpu?: string
   mem?: string
@@ -80,7 +82,7 @@ export function headerLine(input: {
 
   if (input.index === 1) {
     const k8s = input.detail ?? (input.version ? "k8s " + input.version.replace(/-eks.*$/, "") : "")
-    const mode = input.readOnly ? "read-only" : "read-write"
+    const mode = input.modeText ?? (input.readOnly ? "read-only" : "read-write")
     const chip = input.name ?? "helmsman"
     const plain = ` ${chip}   ${input.context}  ${mode}   ${k8s}   v${input.app}`
     return (
