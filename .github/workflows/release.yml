@@ -90,7 +90,7 @@ jobs:
           cat checksums.sha256
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4.1.3
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign the checksums
         working-directory: dist
