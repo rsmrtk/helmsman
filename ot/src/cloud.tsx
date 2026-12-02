@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { smoothCursor } from "./smooth-scroll"
 import { createStore } from "solid-js/store"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
@@ -20,6 +20,7 @@ import { K9S, defaultSort, filterRows, isRightAligned, sortRows, toTable, type R
 import { Picker, type PickerItem } from "./picker"
 import { themeNames, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, runInteractive, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
+import { click } from "./mouse"
 import { PROVIDERS, cliFor, importCommand, providerOf, runImport, type Provider } from "./cloud-data"
 
 // /cloud: the same page as the cluster browser (hm), with AWS names instead of Kubernetes ones: services rather than
@@ -582,27 +583,26 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
     const widths = layout()
     const s = sort()
     if (!t || !widths) return <text> </text>
+    const used = widths.reduce((a, b) => a + b, 0)
     return (
-      <text wrapMode="none" bg={K9S.panel}>
-        <span> </span>
-        <span> </span>
+      <box flexDirection="row" backgroundColor={K9S.panel} height={1} flexShrink={0}>
+        <text wrapMode="none" flexShrink={0}>{"  "}</text>
         {t.columns.map((column, index) => {
           const active = column === s?.column
           const arrow = active ? (s!.desc ? "↓" : "↑") : ""
-          const room = widths[index]! - column.length - arrow.length
+          const label = column + arrow
           const right = isRightAligned(column)
           return (
-            <>
-              <span>{right ? " ".repeat(Math.max(0, room - 1)) : ""}</span>
-              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true, bg: K9S.panel }}>{column}</span>
-              <span style={{ fg: K9S.aqua, bold: true, bg: K9S.panel }}>{arrow}</span>
-              <span>{right ? " " : " ".repeat(Math.max(0, room))}</span>
-            </>
+            <text wrapMode="none" flexShrink={0} width={widths[index]} onMouseUp={click(() => !picker() && toggleSort(column))}>
+              <span>{right ? " ".repeat(Math.max(0, widths[index]! - label.length - 1)) : ""}</span>
+              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true }}>{column}</span>
+              <span style={{ fg: K9S.aqua, bold: true }}>{arrow}</span>
+              <span>{right ? " " : " ".repeat(Math.max(0, widths[index]! - label.length))}</span>
+            </text>
           )
         })}
-        <span style={{ bg: K9S.panel }}>{" ".repeat(Math.max(0, inner() - 1 - widths.reduce((a, b) => a + b, 0)))}</span>
-        <span style={{ bg: K9S.panel }}> </span>
-      </text>
+        <text wrapMode="none" flexGrow={1}>{" ".repeat(Math.max(0, inner() - 1 - used))}</text>
+      </box>
     )
   }
 
@@ -613,11 +613,12 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
       <text
         wrapMode="none"
         bg={K9S.panel}
-        onMouseMove={() => selected() !== index && setSelected(index)}
-        onMouseUp={() => {
+        onMouseMove={() => !picker() && selected() !== index && setSelected(index)}
+        onMouseUp={click(() => {
+          if (picker()) return
           setSelected(index)
           enter()
-        }}
+        })}
       >
         <span> </span>
         <span style={{ fg: active ? K9S.black : color, bg: active ? K9S.sky : K9S.panel, bold: active }}>{pad(text, inner())}</span>
@@ -701,12 +702,12 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
         </Switch>
         {chromeBottomBorder({ width: CW(), color: K9S.sky })}
       </box>
-      {crumbsLine(store.stack.map((item) => (item.type === "table" ? item.service : item.type)))}
+      {crumbsLine(store.stack.map((item) => (item.type === "table" ? item.service : item.type)), (level) => { if (!picker()) while (store.stack.length > level + 1 && store.stack.length > 1) back() })}
       {chromeFlashLine({ width: W(), flash: flash() })}
-      <Show when={picker() === "commands"}>{commandsPicker()}</Show>
-      <Show when={picker() === "themes"}>{themesPicker()}</Show>
-      <Show when={picker() === "regions"}>{regionsPicker()}</Show>
-      <Show when={picker() === "command"}>{commandPalette()}</Show>
+      <Show when={picker() === "commands"}>{untrack(commandsPicker)}</Show>
+      <Show when={picker() === "themes"}>{untrack(themesPicker)}</Show>
+      <Show when={picker() === "regions"}>{untrack(regionsPicker)}</Show>
+      <Show when={picker() === "command"}>{untrack(commandPalette)}</Show>
     </box>
   )
 }

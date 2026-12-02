@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { smoothCursor } from "./smooth-scroll"
 import { createStore } from "solid-js/store"
 import { TextAttributes } from "@opentui/core"
@@ -13,6 +13,7 @@ import { popeyeReport } from "./popeye"
 import { CloudK9s } from "./cloud"
 import { initScreen, INIT_TARGETS } from "./cli/init"
 import { launch } from "./launch"
+import { click } from "./mouse"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
 import { MARK, diffReport, diffWorkloads, driftReport, fetchOverview, fetchWorkloads, gpuReport, overviewReport, toneOf, warningsReport } from "./fleet"
@@ -657,9 +658,14 @@ export function App() {
   // Port-forward needs a port. A pod can declare them on any of its containers (Grafana's are on the third, behind two
   // sidecars), so all containers are read; one port is forwarded straight away, several (or none) open a list where a
   // port can also be typed: `8080` or `local:remote`.
+  let reading = false
   const forwardPorts = async (row: Row) => {
     const forNs = rowNs(row)
     if (!forNs) return say("Select a pod in a namespace first.", true)
+    if (reading) return
+    reading = true
+    // reading the pod takes a moment on a remote cluster: say so, or it looks as if nothing happened
+    notify(`Reading the ports of ${row.name}…`, "info", 6000)
     let ports: PickerItem<string>[] = []
     try {
       const raw = await kubectl(["get", "pod", row.name, "-n", forNs, "-o", "json"], cluster() || undefined)
@@ -672,10 +678,13 @@ export function App() {
           ports.push({ title: `${port.containerPort}`, footer: `${container.name}${port.name ? " · " + port.name : ""}`, value: String(port.containerPort) })
         }
     } catch (error) {
-      return say(error instanceof Error ? error.message : String(error), true)
+      reading = false
+      return notify(error instanceof Error ? error.message : String(error), "error")
     }
+    reading = false
     if (ports.length === 1) return runForward(forNs, row.name, ports[0]!.value)
-    if (!ports.length) say(`${row.name} declares no ports: type one (8080, or local:remote)`)
+    setPopup(undefined)
+    if (!ports.length) notify(`${row.name} declares no ports: type one (8080, or local:remote)`, "info")
     setForwardTo({ ns: forNs, pod: row.name, ports })
     setPicker("ports")
   }
@@ -1513,33 +1522,34 @@ export function App() {
     return widths
   })
 
+  // the header cells are clickable: a click sorts by that column, a second click reverses it (as shift-N / -A / -S / -P do)
   const columnHeader = (): JSX.Element => {
     const t = table()
     const widths = layout()
     const s = sort()
     if (!t || !widths) return <text> </text>
+    const sortable = view().type === "table"
+    const used = widths.reduce((a, b) => a + b, 0)
     return (
-      <text wrapMode="none" bg={K9S.panel}>
-        <span> </span>
-        <span> </span>
+      <box flexDirection="row" backgroundColor={K9S.panel} height={1} flexShrink={0}>
+        <text wrapMode="none" flexShrink={0}>{"  "}</text>
         {t.columns.map((column, index) => {
-          if (widths[index] === 0) return ""
+          if (widths[index] === 0) return null
           const active = column === s?.column
           const arrow = active ? (s!.desc ? "↓" : "↑") : ""
-          const room = widths[index]! - column.length - arrow.length
+          const label = column + arrow
           const right = isRightAligned(column)
           return (
-            <>
-              <span>{right ? " ".repeat(Math.max(0, room - 1)) : ""}</span>
-              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true, bg: K9S.panel }}>{column}</span>
-              <span style={{ fg: K9S.aqua, bold: true, bg: K9S.panel }}>{arrow}</span>
-              <span>{right ? " " : " ".repeat(Math.max(0, room))}</span>
-            </>
+            <text wrapMode="none" flexShrink={0} width={widths[index]} onMouseUp={sortable ? click(() => !picker() && !cloudOpen() && toggleSort(column)) : undefined}>
+              <span style={{ fg: K9S.slate }}>{right ? " ".repeat(Math.max(0, widths[index]! - label.length - 1)) : ""}</span>
+              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true }}>{column}</span>
+              <span style={{ fg: K9S.aqua, bold: true }}>{arrow}</span>
+              <span>{right ? " " : " ".repeat(Math.max(0, widths[index]! - label.length))}</span>
+            </text>
           )
         })}
-        <span style={{ bg: K9S.panel }}>{" ".repeat(Math.max(0, inner() - 1 - widths.reduce((a, b) => a + b, 0)))}</span>
-        <span style={{ bg: K9S.panel }}> </span>
-      </text>
+        <text wrapMode="none" flexGrow={1}>{" ".repeat(Math.max(0, inner() - 1 - used))}</text>
+      </box>
     )
   }
 
@@ -1557,11 +1567,12 @@ export function App() {
       <text
         wrapMode="none"
         bg={K9S.panel}
-        onMouseMove={() => selected() !== index && setSelected(index)}
-        onMouseUp={() => {
+        onMouseMove={() => !picker() && !cloudOpen() && selected() !== index && setSelected(index)}
+        onMouseUp={click(() => {
+          if (picker() || cloudOpen()) return
           setSelected(index)
           enter()
-        }}
+        })}
       >
         <span> </span>
         <span style={{ fg: color, bg, bold: active }}>
@@ -1815,6 +1826,32 @@ export function App() {
     { title: "Delete", footer: "ctrl-d", value: "<ctrl-d>" },
     ...pluginsFor("pods").map((p) => ({ title: p.description, footer: p.shortCut.toLowerCase(), value: `plugin:${p.name}`, category: "Plugins" })),
   ]
+  // What an item of the pod's action list does, for the pod it was opened on. Enter and the mouse both come here, so they
+  // cannot differ: nothing is replayed as a key press, and the pod is the one the list was opened for.
+  const podAction = (value: string, row: Row) => {
+    const forNs = rowNs(row)
+    if (value.startsWith("plugin:")) {
+      const found = plugins.find((p) => p.name === value.slice(7))
+      return found ? runPlugin(found, row, "pods") : undefined
+    }
+    switch (value) {
+      case "<d>": return describe("pods", row)
+      case "<l>": return void podLogs(row, false)
+      case "<shift-l>": return void podLogs(row, true)
+      case "<x>": return diagnose(row)
+      case "<y>": return yaml("pods", row)
+      case "containers": return forNs ? push({ type: "containers", ns: forNs, pod: row.name, filter: "" }) : undefined
+      case "<s>": return podShell(row, "shell")
+      case "<a>": return podShell(row, "attach")
+      case "<p>": return podShell(row, "forward")
+      case "<o>": {
+        const at = table()?.columns.indexOf("NODE") ?? -1
+        const nodeName = at >= 0 ? row.cells[at] : undefined
+        return nodeName ? push({ type: "table", kind: "nodes", filter: nodeName }) : say("This pod is not scheduled on a node yet.", true)
+      }
+      case "<ctrl-d>": return remove("pods", row)
+    }
+  }
   const actionsPicker = (): JSX.Element => {
     const row = currentRow()
     return (
@@ -1825,16 +1862,7 @@ export function App() {
         onClose={() => setPicker(undefined)}
         onSelect={(item) => {
           setPicker(undefined)
-          if (item.value.startsWith("plugin:")) {
-            const found = plugins.find((p) => p.name === item.value.slice(7))
-            return found && row ? runPlugin(found, row, "pods") : undefined
-          }
-          if (item.value === "containers") {
-            const forNs = row && rowNs(row)
-            return row && forNs ? push({ type: "containers", ns: forNs, pod: row.name, filter: "" }) : undefined
-          }
-          const evt = keyEvent(item.value)
-          if (evt) queueMicrotask(() => handleKey(evt))
+          if (row) queueMicrotask(() => podAction(item.value, row))
         }}
       />
     )
@@ -1922,11 +1950,16 @@ export function App() {
     return lines().slice(start, start + bodyRows())
   })
 
+  const backTo = (level: number) => {
+    // each `back()` resets the screen state, so go one level at a time
+    while (store.stack.length > level + 1 && store.stack.length > 1) back()
+  }
   const crumbs = (): JSX.Element =>
     crumbsLine(
       store.stack.map((item) =>
         item.type === "table" ? item.kind : item.type === "xray" ? `xray ${item.kind}` : item.type === "containers" ? "containers" : item.type === "text" ? item.name : item.type,
       ),
+      (level) => !picker() && !cloudOpen() && backTo(level),
     )
 
   const flashLine = (): JSX.Element => chromeFlashLine({ width: W(), flash: flash() })
@@ -1957,11 +1990,12 @@ export function App() {
       <text
         wrapMode="none"
         bg={K9S.panel}
-        onMouseMove={() => selected() !== index && setSelected(index)}
-        onMouseUp={() => {
+        onMouseMove={() => !picker() && !cloudOpen() && selected() !== index && setSelected(index)}
+        onMouseUp={click(() => {
+          if (picker() || cloudOpen()) return
           setSelected(index)
           xrayEnter()
-        }}
+        })}
       >
         <span> </span>
         <span style={{ fg: active ? K9S.black : K9S.slate, bg }}>{guide}</span>
@@ -2050,12 +2084,12 @@ export function App() {
       </box>
       {crumbs()}
       {flashLine()}
-      <Show when={picker() === "commands"}>{commandsPicker()}</Show>
-      <Show when={picker() === "themes"}>{themesPicker()}</Show>
-      <Show when={picker() === "ports" && forwardTo()}>{portsPicker()}</Show>
-      <Show when={picker() === "forwards"}>{forwardsPicker()}</Show>
-      <Show when={picker() === "bookmarks"}>{bookmarksPicker()}</Show>
-      <Show when={picker() === "init"}>{initPicker()}</Show>
+      <Show when={picker() === "commands"}>{untrack(commandsPicker)}</Show>
+      <Show when={picker() === "themes"}>{untrack(themesPicker)}</Show>
+      <Show when={picker() === "ports" && forwardTo()}>{untrack(portsPicker)}</Show>
+      <Show when={picker() === "forwards"}>{untrack(forwardsPicker)}</Show>
+      <Show when={picker() === "bookmarks"}>{untrack(bookmarksPicker)}</Show>
+      <Show when={picker() === "init"}>{untrack(initPicker)}</Show>
       <Show when={cloudOpen()}>
         <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>
           <CloudK9s initial={cloudOpen()} onClose={() => setCloudOpen(undefined)} />
@@ -2075,14 +2109,15 @@ export function App() {
           paddingRight={2}
           paddingTop={1}
           paddingBottom={1}
+          onMouseUp={click(() => setPopup(undefined))}
         >
           <text wrapMode="word" fg={K9S.white}>
             {popup()!.text}
           </text>
         </box>
       </Show>
-      <Show when={picker() === "actions"}>{actionsPicker()}</Show>
-      <Show when={picker() === "command"}>{commandPalette()}</Show>
+      <Show when={picker() === "actions"}>{untrack(actionsPicker)}</Show>
+      <Show when={picker() === "command"}>{untrack(commandPalette)}</Show>
     </box>
   )
 }

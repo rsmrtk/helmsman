@@ -179,6 +179,10 @@ build; running needs nothing else.
 is read through `kubectl`, with the kubeconfig you already have. `?` lists every key, `:` jumps anywhere, `/` filters,
 Enter on a pod opens its actions, and a row follows the mouse.
 
+Everything works from the keyboard and from the mouse, through the same code: click a row to open it, click a list item in
+a pop-up (or outside it to close), click a column header to sort (again to reverse), click an earlier crumb at the bottom to
+go back to that screen, `‹ back` and `◐ theme` at the top, the wheel to scroll, and a corner pop-up to dismiss it.
+
 | Screen / key | What it does |
 | --- | --- |
 | `:xray dp` (`sts` `ds` `rs` `job` `cj` `svc` `po`) | a tree of what a kind owns and uses: namespace, workload, replica set, pod, containers, with the config maps, secrets, claims and service account each pod refers to. A failing pod colours every ancestor. Enter / `Space` fold, `*` folds everything, `d` `y` `l` act on the node |

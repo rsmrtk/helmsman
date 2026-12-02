@@ -1,6 +1,7 @@
 import type { JSX } from "solid-js"
 import type { ColorInput } from "@opentui/core"
 import { K9S } from "./model"
+import { click } from "./mouse"
 
 // The drawing half of the k9s-style browsers : the header with
 // its hotkey menu and logo, the frame, the prompt, the crumbs and the flash
@@ -67,10 +68,10 @@ export function headerLine(input: {
   if (input.index === 0)
     return (
       <box flexDirection="row" justifyContent="space-between" width={input.width} paddingLeft={1} paddingRight={1}>
-        <text wrapMode="none" fg={input.canGoBack ? K9S.white : K9S.slate} onMouseUp={() => input.canGoBack && input.onBack()}>
+        <text wrapMode="none" fg={input.canGoBack ? K9S.white : K9S.slate} onMouseUp={click(() => input.canGoBack && input.onBack())}>
           {" ‹ back "}
         </text>
-        <text wrapMode="none" fg={K9S.slate} onMouseUp={() => input.onTheme()}>
+        <text wrapMode="none" fg={K9S.slate} onMouseUp={click(() => input.onTheme())}>
           {" ◐ theme "}
         </text>
       </box>
@@ -206,17 +207,35 @@ export function promptBox(input: { width: number; prompt: Prompt; hint: string }
   )
 }
 
-export function crumbsLine(labels: string[]): JSX.Element {
+// The trail of screens. With `onPick`, every earlier crumb is clickable and takes you back to that screen.
+export function crumbsLine(labels: string[], onPick?: (index: number) => void): JSX.Element {
+  if (!onPick)
+    return (
+      <text wrapMode="none">
+        <span> </span>
+        {labels.map((label, index) => (
+          <>
+            <span style={{ fg: index === labels.length - 1 ? K9S.orange : K9S.slate, bold: index === labels.length - 1 }}>{label}</span>
+            <span style={{ fg: K9S.slate }}>{index === labels.length - 1 ? "" : "  ›  "}</span>
+          </>
+        ))}
+      </text>
+    )
   return (
-    <text wrapMode="none">
-      <span> </span>
-      {labels.map((label, index) => (
-        <>
-          <span style={{ fg: index === labels.length - 1 ? K9S.orange : K9S.slate, bold: index === labels.length - 1 }}>{label}</span>
-          <span style={{ fg: K9S.slate }}>{index === labels.length - 1 ? "" : "  ›  "}</span>
-        </>
-      ))}
-    </text>
+    <box flexDirection="row" height={1} flexShrink={0}>
+      <text wrapMode="none" flexShrink={0}>{" "}</text>
+      {labels.map((label, index) => {
+        const last = index === labels.length - 1
+        return (
+          <>
+            <text wrapMode="none" flexShrink={0} fg={last ? K9S.orange : K9S.white} attributes={last ? 1 : 0} onMouseUp={last ? undefined : click(() => onPick(index))}>
+              {label}
+            </text>
+            <text wrapMode="none" flexShrink={0} fg={K9S.slate}>{last ? "" : "  ›  "}</text>
+          </>
+        )
+      })}
+    </box>
   )
 }
 

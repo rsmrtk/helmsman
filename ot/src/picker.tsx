@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
 import { RGBA, TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import { theme } from "./theme"
+import { click, once } from "./mouse"
 
 // A pop-up list over whatever is on screen: dimmed backdrop, a panel with the title and "esc", a search field, grouped
 // rows with the highlighted one filled, and a footer of hints. It is the one shape every picker in hm takes (the
@@ -42,6 +43,9 @@ export function Picker<T>(props: {
   onMove?: (item: PickerItem<T>) => void
 }) {
   const dimensions = useTerminalDimensions()
+  // a list row picked by a mouse whose release arrives twice must still pick once
+  const select = once((item: PickerItem<T>) => props.onSelect(item))
+  const close = once(() => props.onClose())
   const [query, setQuery] = createSignal("")
   const [index, setIndex] = createSignal(Math.max(0, props.items.findIndex((item) => item.current)))
   let scroll: ScrollBoxRenderable | undefined
@@ -83,12 +87,12 @@ export function Picker<T>(props: {
   useKeyboard((evt) => {
     evt.preventDefault()
     evt.stopPropagation()
-    if (evt.name === "escape") return props.onClose()
+    if (evt.name === "escape") return close()
     if (evt.name === "return") {
       const q = query().trim()
       const item = filtered()[index()]
       if (props.onRaw && q && (!item || /\s/.test(q) || props.preferRaw?.(q))) return props.onRaw(q)
-      return item && props.onSelect(item)
+      return item && select(item)
     }
     if (evt.name === "down" || (evt.ctrl && evt.name === "n") || (evt.name === "tab" && !evt.shift)) return move(index() + 1)
     if (evt.name === "up" || (evt.ctrl && evt.name === "p") || (evt.name === "tab" && evt.shift)) return move(index() - 1)
@@ -132,14 +136,15 @@ export function Picker<T>(props: {
       alignItems="center"
       paddingTop={Math.floor(dimensions().height / 4)}
       backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
+      onMouseUp={click(() => close())}
     >
-      <box width={width()} backgroundColor={theme.backgroundPanel} paddingTop={1}>
+      <box width={width()} backgroundColor={theme.backgroundPanel} paddingTop={1} onMouseUp={(event: { stopPropagation?: () => void }) => event.stopPropagation?.()}>
         <box paddingLeft={4} paddingRight={4} paddingBottom={1}>
           <box flexDirection="row" justifyContent="space-between">
             <text fg={theme.text} attributes={TextAttributes.BOLD}>
               {props.title}
             </text>
-            <text fg={theme.textMuted}>esc</text>
+            <text fg={theme.textMuted} onMouseUp={click(() => close())}>esc</text>
           </box>
           <box paddingTop={1} flexDirection="row">
             <text fg={query() ? theme.text : theme.textMuted}>{query() || props.placeholder || "Search"}</text>
@@ -180,7 +185,7 @@ export function Picker<T>(props: {
                             paddingRight={3}
                             gap={1}
                             onMouseMove={() => index() !== filtered().indexOf(item) && move(filtered().indexOf(item))}
-                            onMouseUp={() => props.onSelect(item)}
+                            onMouseUp={click(() => select(item))}
                             backgroundColor={active() ? theme.primary : RGBA.fromInts(0, 0, 0, 0)}>
                             <Show when={item.current}>
                               <text fg={active() ? theme.selectedListItemText : theme.primary}>●</text>
