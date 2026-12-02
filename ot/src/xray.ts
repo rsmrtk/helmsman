@@ -3,7 +3,7 @@
 // JSON kubectl already gives, so it needs nothing the other screens do not.
 
 export type XStatus = "ok" | "warn" | "toast" | "completed" | "none"
-export type XNode = { id: string; kind: string; name: string; ns?: string; status: XStatus; info: string; ref?: boolean; children: XNode[] }
+export type XNode = { id: string; kind: string; name: string; ns?: string; status: XStatus; info: string; ref?: boolean; owner?: string; children: XNode[] }
 export type XItems = Record<string, any[]> // by plural kind: pods, deployments, ...
 
 // the words `:xray <word>` accepts
@@ -47,7 +47,7 @@ function podNode(pod: any): XNode {
     const st = states.find((s) => s.name === c.name)
     const reason = st?.state?.waiting?.reason ?? st?.state?.terminated?.reason
     const cs: XStatus = st?.ready ? "ok" : st?.state?.terminated?.reason === "Completed" ? "completed" : "toast"
-    n.children.push(node("container", c.name, ns, cs, `${shortImage(c.image ?? "")}${reason ? `  ${reason}` : ""}`))
+    n.children.push({ ...node("container", c.name, ns, cs, `${shortImage(c.image ?? "")}${reason ? `  ${reason}` : ""}`), owner: pod.metadata.name })
   }
   for (const c of pod.spec?.initContainers ?? []) n.children.push(node("container", c.name, ns, "completed", `init  ${shortImage(c.image ?? "")}`))
   const refs = new Map<string, XNode>()
