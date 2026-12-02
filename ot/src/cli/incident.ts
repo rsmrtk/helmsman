@@ -2,6 +2,7 @@ import { openStore, incidentsFile, type Severity, type Status } from "../inciden
 import { incidentId, incidentLines, incidentsLines, duration } from "../incident-view"
 import { toneOf } from "../fleet"
 import { c } from "./util"
+import { embedConfig, httpEmbedder } from "../embed"
 
 // `helmsman incident ...` in a terminal: the same record the screens inside helmsman and nami read and write.
 
@@ -15,6 +16,9 @@ export const INCIDENT_HELP = `usage: helmsman incident <command>
   resolve [cause]                close the current incident
   export <n>                     the post-mortem draft, as Markdown on stdout
   stats                          counts, mean time to resolve, causes that come back
+  search <text>                  find earlier incidents by words and by meaning
+  index                          embed new or changed incidents (only those; the text is redacted first)
+  embed-check                    is the embeddings endpoint reachable with your key, and what does it send
 
 The record is ${"~/.local/share/hm/incidents.db"} (HM_INCIDENTS_DB overrides it).`
 
@@ -89,6 +93,34 @@ export async function runIncident(argv: string[]): Promise<number> {
         out(`mean time to resolve: ${s.mttrMs === undefined ? "-" : duration(s.mttrMs)}`)
         out(`recorded actions: ${s.actions}`)
         for (const [cause, n] of s.recurring) out(`coming back: "${cause}" x${n}`)
+        return 0
+      }
+      case "embed-check": {
+        const cfg = embedConfig()
+        if (!cfg) return fail("no embeddings configured: set HM_EMBED_URL and a key (HM_EMBED_KEY, or DASHSCOPE_API_KEY), or ~/.config/hm/embeddings.yaml")
+        const e = httpEmbedder(cfg)
+        const t0 = Date.now()
+        const [v] = await e.embed(["OOMKilled: memory limit too low"])
+        out(`${c.green("✓")} ${cfg.url}  model ${cfg.model}  ${v!.length} dimensions  ${Date.now() - t0} ms`)
+        out(c.dim(`text sent to ${cfg.url} is redacted first (keys, tokens, passwords, addresses, long blobs).`))
+        return 0
+      }
+      case "index": {
+        const cfg = embedConfig()
+        if (!cfg) return fail("no embeddings configured (see helmsman incident embed-check)")
+        const r = await st.indexAll(httpEmbedder(cfg), (process.env.HM_EMBED_ENC as "f32" | "i8") ?? "f32", (done, total) => process.stdout.isTTY && process.stdout.write(`\r  ${done}/${total}`))
+        const v = st.vectorStats()
+        out(`\n${r.incidents} incidents, ${r.sent} texts sent; ${v.vectors} vectors, ${(v.bytes / 1e6).toFixed(2)} MB`)
+        return 0
+      }
+      case "search": {
+        const text = rest.join(" ")
+        if (!text) return fail("what to look for: helmsman incident search <text>")
+        const cfg = embedConfig()
+        const r = await st.recall(text, cfg ? httpEmbedder(cfg) : undefined, { limit: 6 })
+        out(c.dim(`${r.mode === "hybrid" ? "words and meaning" : `words only (${r.why})`}`))
+        if (!r.hits.length) out("nothing like it yet")
+        for (const h of r.hits) out(`${incidentId(h.incident)}  ${h.incident.title}  [${h.incident.status}]${h.incident.root_cause ? `  cause: ${h.incident.root_cause}` : ""}`)
         return 0
       }
       default:

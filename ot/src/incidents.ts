@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
+import { decode, dot, encode, textHash, type Embedder, type Encoding } from "./embed"
 
 // The incident store: what happened, what was done about it, and what is left to do. One SQLite file shared by helmsman and
 // nami on a machine (and the same schema on a team server). It is deliberately NOT part of nami's own session database: that
@@ -59,6 +60,15 @@ const MIGRATIONS: string[] = [
    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
   // full-text search over what a person would remember an incident by, for "has this happened before?"
   `CREATE VIRTUAL TABLE incident_fts USING fts5(title, root_cause, summary, notes, tokenize = 'porter unicode61');`,
+  // the vectors: one row per piece of text worth finding an incident by. `model` and `dims` are kept so a change of model is
+  // noticed (old vectors are not comparable with new ones) instead of silently giving nonsense.
+  `CREATE TABLE incident_vec (
+     id TEXT PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incident(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, text_hash TEXT NOT NULL,
+     model TEXT NOT NULL, dims INTEGER NOT NULL, enc TEXT NOT NULL, vec BLOB NOT NULL, ts TEXT NOT NULL
+   );
+   CREATE INDEX incident_vec_inc_idx ON incident_vec(incident_id);
+   CREATE INDEX incident_vec_model_idx ON incident_vec(model, dims);`,
 ]
 
 export function openStore(file = incidentsFile()): Store {
@@ -192,6 +202,105 @@ export class Store {
     const q = terms.map((t) => `"${t}"`).join(" OR ")
     const rows = this.db.query("SELECT i.*, bm25(incident_fts) AS score FROM incident_fts JOIN incident i ON i.rowid = incident_fts.rowid WHERE incident_fts MATCH ? ORDER BY score LIMIT ?").all(q, (opts.limit ?? 5) + 1) as any[]
     return rows.filter((r) => r.id !== opts.exclude).slice(0, opts.limit ?? 5).map((r) => ({ incident: rowToIncident(r), score: -r.score }))
+  }
+
+  // ---- semantic memory: vectors from the provider, searched here -------------------------------------------------------------
+
+  // The pieces of an incident worth finding it by: what it is called, what caused it, how it ended, and what was seen on the way.
+  chunks(id: string): { key: string; kind: string; text: string }[] {
+    const inc = this.get(id)
+    if (!inc) return []
+    const out: { key: string; kind: string; text: string }[] = []
+    const head = [inc.title, inc.root_cause && `cause: ${inc.root_cause}`, inc.summary && `outcome: ${inc.summary}`].filter(Boolean).join("\n")
+    out.push({ key: "head", kind: "incident", text: head })
+    // the root cause is already in the head; its "observation" event would be the same text twice
+    for (const e of this.timeline(id)) if ((e.kind === "note" || e.kind === "observation") && e.text.trim().length > 12 && !e.text.startsWith("root cause:")) out.push({ key: e.id, kind: e.kind, text: e.text })
+    return out
+  }
+
+  // Embeds what is new or changed since last time and nothing else (the hash of the text decides), and drops vectors whose
+  // text is gone. Returns how many texts were sent to the provider.
+  async index(id: string, embedder: Embedder, enc: Encoding = "f32"): Promise<number> {
+    const want = this.chunks(id)
+    const have = new Map((this.db.query("SELECT source, text_hash, model, dims FROM incident_vec WHERE incident_id = ?").all(id) as any[]).map((r) => [r.source, r]))
+    const todo = want.filter((c) => {
+      const h = have.get(c.key)
+      return !h || h.text_hash !== textHash(c.text) || h.model !== embedder.model || (embedder.dims && h.dims !== embedder.dims)
+    })
+    if (todo.length) {
+      const vecs = await embedder.embed(todo.map((c) => c.text))
+      this.db.transaction(() => {
+        for (const [i, c] of todo.entries()) {
+          this.db.query("DELETE FROM incident_vec WHERE incident_id = ? AND source = ?").run(id, c.key)
+          this.db.query("INSERT INTO incident_vec(id,incident_id,kind,source,text,text_hash,model,dims,enc,vec,ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(randomUUID(), id, c.kind, c.key, c.text, textHash(c.text), embedder.model, vecs[i]!.length, enc, encode(vecs[i]!, enc), now())
+        }
+      })()
+    }
+    const keep = new Set(want.map((c) => c.key))
+    for (const key of have.keys()) if (!keep.has(key)) this.db.query("DELETE FROM incident_vec WHERE incident_id = ? AND source = ?").run(id, key)
+    return todo.length
+  }
+
+  // Everything that has no vectors yet (or has stale ones): a first run over an existing store, or after a change of model.
+  async indexAll(embedder: Embedder, enc: Encoding = "f32", onProgress?: (done: number, total: number) => void): Promise<{ incidents: number; sent: number }> {
+    const ids = (this.db.query("SELECT id FROM incident ORDER BY opened_at").all() as { id: string }[]).map((r) => r.id)
+    let sent = 0
+    for (const [i, id] of ids.entries()) {
+      sent += await this.index(id, embedder, enc)
+      onProgress?.(i + 1, ids.length)
+    }
+    return { incidents: ids.length, sent }
+  }
+
+  vectorStats() {
+    const r = this.db.query("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(vec)),0) AS bytes, COUNT(DISTINCT incident_id) AS incidents, GROUP_CONCAT(DISTINCT model) AS models, MAX(dims) AS dims FROM incident_vec").get() as any
+    return { vectors: r.n as number, bytes: r.bytes as number, incidents: r.incidents as number, models: (r.models ?? "") as string, dims: (r.dims ?? 0) as number }
+  }
+
+  // Nearest by meaning: a brute-force scan of the vectors of one model. At the sizes an incident store reaches (tens of
+  // thousands of vectors) this is milliseconds and needs no index; see the measurements in the README.
+  // `minScore` is the cosine below which a vector is "not about this": without it the nearest ones are returned however far
+  // they are. Unrelated texts do not score zero with real embeddings, so the right value depends on the model and has to be
+  // measured on real incidents (HM_EMBED_MIN); 0.3 is a starting point, not a finding.
+  semantic(query: Float32Array, model: string, limit = 5, minScore = Number(process.env.HM_EMBED_MIN ?? 0.3)): { incident: Incident; score: number; text: string }[] {
+    const rows = this.db.query("SELECT incident_id, text, enc, vec FROM incident_vec WHERE model = ? AND dims = ?").iterate(model, query.length) as Iterable<{ incident_id: string; text: string; enc: Encoding; vec: Uint8Array }>
+    const best = new Map<string, { score: number; text: string }>()
+    for (const r of rows) {
+      const score = dot(query, decode(r.vec, r.enc))
+      const cur = best.get(r.incident_id)
+      if (!cur || score > cur.score) best.set(r.incident_id, { score, text: r.text })
+    }
+    return [...best].filter(([, v]) => v.score >= minScore).sort((a, b) => b[1].score - a[1].score).slice(0, limit).flatMap(([id, v]) => {
+      const incident = this.get(id)
+      return incident ? [{ incident, ...v }] : []
+    })
+  }
+
+  // Words and meaning together, fused by rank (reciprocal rank fusion): an incident that both a word search and a vector search
+  // like beats one that only one likes, and neither scale has to be trusted. Without an embedder, or when the provider fails,
+  // it is the word search alone, and `mode` says which one answered.
+  async recall(text: string, embedder: Embedder | undefined, opts: { exclude?: string; limit?: number } = {}): Promise<{ mode: "hybrid" | "words"; why?: string; hits: { incident: Incident; score: number; text?: string }[] }> {
+    const limit = opts.limit ?? 5
+    const words = this.similar(text, { exclude: opts.exclude, limit: limit * 3 })
+    if (!embedder) return { mode: "words", why: "no embeddings configured", hits: words.slice(0, limit) }
+    let meaning: ReturnType<Store["semantic"]> = []
+    try {
+      const [q] = await embedder.embed([text])
+      meaning = this.semantic(q!, embedder.model, limit * 3).filter((h) => h.incident.id !== opts.exclude)
+    } catch (error) {
+      return { mode: "words", why: error instanceof Error ? error.message : String(error), hits: words.slice(0, limit) }
+    }
+    const K = 60
+    const fused = new Map<string, { incident: Incident; score: number; text?: string }>()
+    const add = (list: { incident: Incident; text?: string }[]) => list.forEach((h, i) => {
+      const cur = fused.get(h.incident.id) ?? { incident: h.incident, score: 0, text: h.text }
+      cur.score += 1 / (K + i + 1)
+      cur.text ??= h.text
+      fused.set(h.incident.id, cur)
+    })
+    add(words)
+    add(meaning)
+    return { mode: "hybrid", hits: [...fused.values()].sort((a, b) => b.score - a.score).slice(0, limit) }
   }
 
   // ---- analytics --------------------------------------------------------------------------------------------------------

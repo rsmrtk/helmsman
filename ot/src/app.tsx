@@ -15,6 +15,7 @@ import { initScreen, INIT_TARGETS } from "./cli/init"
 import { launch } from "./launch"
 import { ACTION_CLASS, audit, auditFile, effectiveMode, evaluate, loadPolicy, readAudit, verifyAudit, type Action, type Mode, type Outcome } from "./safety"
 import { assess, type Assessment } from "./blast"
+import { embedConfig, httpEmbedder } from "./embed"
 import { Confirm, type ConfirmProps } from "./confirm"
 import { openStore, type Incident, type Severity, type Status, type Store } from "./incidents"
 import { headerChip, incidentLines, incidentsLines, incidentId } from "./incident-view"
@@ -1059,7 +1060,10 @@ export function App() {
     openText("incident", `${incidentId(inc)}`, async () => {
       const st = requireStore()
       const fresh = st.get(inc.id) ?? inc
-      return incidentLines(fresh, st.timeline(inc.id), st.todos(inc.id), st.similar([fresh.title, fresh.root_cause].join(" "), { exclude: inc.id, limit: 4 })).join("\n")
+      // by words and by meaning when an embeddings key is configured, by words alone otherwise
+      const cfg = embedConfig()
+      const recalled = await st.recall([fresh.title, fresh.root_cause].join(" "), cfg ? httpEmbedder(cfg) : undefined, { exclude: inc.id, limit: 4 })
+      return incidentLines(fresh, st.timeline(inc.id), st.todos(inc.id), recalled.hits).join("\n")
     })
 
   const incidentCommand = (args: string[]) =>
