@@ -259,15 +259,17 @@ export function flashLine(input: { width: number; flash: Flash | undefined }): J
 function TopButtons(props: { input: { width: number; canGoBack: boolean; onBack: () => void; onTheme: () => void; onExit?: () => void } }): JSX.Element {
   const [hot, setHot] = createSignal("")
   const btn = (id: string, label: string, enabled: boolean, run: () => void) => (
-    <text
-      wrapMode="none"
-      fg={hot() === id && enabled ? theme.selectedListItemText : enabled ? K9S.white : K9S.slate}
-      bg={hot() === id && enabled ? theme.primary : undefined}
-      onMouseMove={() => setHot(id)}
+    <box
+      flexShrink={0}
+      backgroundColor={hot() === id && enabled ? theme.primary : undefined}
+      onMouseMove={() => hot() !== id && setHot(id)}
+      onMouseOver={() => setHot(id)}
       onMouseOut={() => hot() === id && setHot("")}
       onMouseUp={click(() => enabled && run())}>
-      {label}
-    </text>
+      <text wrapMode="none" fg={hot() === id && enabled ? theme.selectedListItemText : enabled ? K9S.white : K9S.slate}>
+        {label}
+      </text>
+    </box>
   )
   return (
     <box flexDirection="row" justifyContent="space-between" width={props.input.width} paddingLeft={1} paddingRight={1}>
