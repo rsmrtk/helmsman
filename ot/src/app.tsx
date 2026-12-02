@@ -16,6 +16,7 @@ import { launch } from "./launch"
 import { ACTION_CLASS, audit, auditFile, effectiveMode, evaluate, loadPolicy, readAudit, verifyAudit, type Action, type Mode, type Outcome } from "./safety"
 import { assess, type Assessment } from "./blast"
 import { embedConfig, httpEmbedder } from "./embed"
+import { Brain } from "./brain"
 import { Confirm, type ConfirmProps } from "./confirm"
 import { openStore, type Incident, type Severity, type Status, type Store } from "./incidents"
 import { headerChip, incidentLines, incidentsLines, incidentId } from "./incident-view"
@@ -98,7 +99,7 @@ type View =
   | { type: "pulse" }
   | { type: "help" }
 
-export function App() {
+export function App(props: { start?: string } = {}) {
   const dialog = useDialog()
   const toast = useToast()
   const renderer = useRenderer()
@@ -183,7 +184,7 @@ export function App() {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | "brain" | "lessons" | undefined>()
   // port-forward: the pod being forwarded and the ports it declares (every container, TCP only)
   const [forwardTo, setForwardTo] = createSignal<{ ns: string; pod: string; ports: PickerItem<string>[] }>()
   const say = (message: string, error = false) => {
@@ -488,6 +489,7 @@ export function App() {
   // problems with the rules, or a record that cannot be kept, are said once at the start rather than found out at the worst moment
   onMount(() => {
     refreshActive()
+    if (props.start) queueMicrotask(() => runCommand(props.start!))
     const problems = (policy as unknown as { problems?: string[] }).problems ?? []
     if (problems.length) notify(`Policy: ${problems.length} problem(s), those rules are skipped. See :policy`, "error", 9000)
     else if (policy.auditRequired) {
@@ -1141,6 +1143,111 @@ export function App() {
       openText("postmortem", `post-mortem ${incidentId(inc)}`, async () => st.postmortem(inc.id))
     })
 
+  // ---- the brain: what nami remembers, read straight from the same store the agents write to ------------------------------
+
+  const tierMark = (t: string) => (t === "gold" ? MARK.ok : t === "silver" ? MARK.warn : MARK.muted)
+  const lastScreen = () =>
+    withStore((st) => {
+      const b = new Brain(st)
+      const l = b.last()
+      const o = b.overview()
+      openText("brain", "brain · last entry", async () =>
+        [
+          MARK.head + "LAST ENTRY",
+          l ? `${l.when.slice(0, 19).replace("T", " ")}   ${l.what}` : MARK.muted + "the memory is empty: :incident new <title>",
+          "",
+          MARK.head + "WHAT IS REMEMBERED",
+          `${o.incidents} incidents   ${o.open} open   ${o.confirmed} confirmed (gold)`,
+          `${o.todosOpen} open to-dos   knowledge: ${o.gold} gold   ${o.silver} silver (unconfirmed)   ${o.bronze} waiting to be distilled`,
+        ].join("\n"),
+      )
+    })
+  const backlogScreen = () =>
+    withStore((st) => {
+      const items = new Brain(st).openTodos(40)
+      openText("brain", "brain · open to-dos", async () =>
+        [MARK.head + `OPEN TO-DOS   ${items.length}`, ...(items.length ? items.map((t) => `${MARK.warn}${incidentId(t.incident).padEnd(10)}${t.text}   (${t.incident.title.slice(0, 40)})`) : [MARK.ok + "nothing open"])].join("\n"),
+      )
+    })
+  const recallScreen = (text: string) => {
+    if (!text.trim()) return notify("What to look for: :recall <symptom or keywords>", "info")
+    withStore((st) => {
+      const cfg = embedConfig()
+      openText("brain", `brain · recall "${text.slice(0, 40)}"`, async () => {
+        const r = await new Brain(st).recall(text, cfg ? httpEmbedder(cfg) : undefined, { limit: 10 })
+        return [
+          MARK.head + `${r.hits.length} match(es)   ${r.mode === "hybrid" ? "words and meaning" : `words only (${r.why})`}   gold = confirmed, silver = not`,
+          "",
+          ...(r.hits.length ? r.hits.flatMap((h) => [`${tierMark(h.tier)}[${h.tier.toUpperCase()}] ${h.ref}${h.status ? ` (${h.status})` : ""}  ${h.title}`, `${MARK.muted}    ${h.text.slice(0, 200)}`]) : [MARK.muted + "nothing like it yet: treat it as new"]),
+        ].join("\n")
+      })
+    })
+  }
+  const lessonsCommand = () =>
+    withStore((st) => {
+      if (!st.db.query("SELECT 1 FROM knowledge WHERE tier = 'silver' LIMIT 1").get()) return notify("No unconfirmed lessons waiting.", "info")
+      setPicker("lessons")
+    })
+  const confirmCurrent = () =>
+    withStore((st) => {
+      const cur = st.active()
+      if (!cur) return notify("No incident is being worked on.", "info")
+      if (!cur.root_cause.trim()) return notify(`${incidentId(cur)} has no cause yet: :resolve <cause> or :incident, then confirm`, "error")
+      new Brain(st).confirmIncident(cur.id)
+      notify(`${incidentId(cur)} confirmed: its cause is now gold, a source answers may rest on`, "success", 5000)
+    })
+  const brainPicker = (): JSX.Element => {
+    const st = incidentStore()
+    const o = st ? new Brain(st).overview() : undefined
+    const cur = st?.active()
+    return (
+      <Picker
+        title="Brain"
+        placeholder={o ? `${o.incidents} incidents · ${o.open} open · ${o.todosOpen} to-dos · ${o.gold} gold · ${o.silver} silver` : "the memory cannot be opened"}
+        items={[
+          { title: "Incident history", footer: `${o?.incidents ?? 0}`, value: "incidents", category: "Memory" },
+          { title: cur ? `Current incident: ${incidentId(cur)} ${cur.title.slice(0, 30)}` : "Current incident", footer: cur ? "now" : "none", value: "show", category: "Memory" },
+          { title: "Last entry", footer: ":last", value: "last", category: "Memory" },
+          { title: "To-do across incidents", footer: `${o?.todosOpen ?? 0} open`, value: "backlog", category: "Memory" },
+          { title: "Search the memory…", footer: ":recall <text>", value: "recall", category: "Ask" },
+          { title: "Lessons waiting for a person to confirm", footer: `${o?.silver ?? 0} silver`, value: "lessons", category: "Curate" },
+          { title: "Confirm the current incident's cause", footer: ":confirm", value: "confirm", category: "Curate" },
+          { title: "Post-mortem draft", footer: ":pm", value: "pm", category: "Write" },
+          { title: "Open a new incident", footer: ":incident new", value: "new", category: "Write" },
+        ]}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          queueMicrotask(() => {
+            if (item.value === "show") return incidentCommand(["show"])
+            if (item.value === "recall") return setPrompt({ kind: ":", value: "recall " })
+            if (item.value === "new") return setPrompt({ kind: ":", value: "incident new " })
+            runCommand(item.value)
+          })
+        }}
+      />
+    )
+  }
+  const lessonsPicker = (): JSX.Element => {
+    const st = incidentStore()
+    const rows = (st?.db.query("SELECT id, title FROM knowledge WHERE tier = 'silver' ORDER BY ts DESC LIMIT 40").all() ?? []) as { id: string; title: string }[]
+    return (
+      <Picker
+        title="Confirm a lesson"
+        placeholder="Pick one to make it gold: a source answers may rest on"
+        items={rows.map((r) => ({ title: r.title, value: r.id, category: "Silver (unconfirmed)" }))}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          withStore((s2) => {
+            new Brain(s2).promote(item.value)
+            notify("Confirmed: the lesson is now gold", "success", 3000)
+          })
+        }}
+      />
+    )
+  }
+
   const incidentPicker = (): JSX.Element => {
     const st = incidentStore()
     const live = st?.list({ status: "active", limit: 30 }) ?? []
@@ -1466,6 +1573,12 @@ export function App() {
     if (word === "rw" || word === "readwrite") return setMode("readwrite")
     if (word === "ro" || word === "readonly") return setMode("readonly")
     if (word === "mode") return notify(`${ctxName() || "this cluster"}: ${modeNow().mode}${modeNow().locked ? " (pinned by policy)" : ""}`, "info")
+    if (word === "brain") return setPicker("brain")
+    if (word === "last") return lastScreen()
+    if (word === "backlog") return backlogScreen()
+    if (word === "recall") return recallScreen(rest.join(" "))
+    if (word === "lessons") return lessonsCommand()
+    if (word === "confirm") return confirmCurrent()
     if (word === "incident" || word === "inc") return incidentCommand(rest)
     if (word === "incidents") return openText("incidents", "incidents", async () => incidentsLines(requireStore(), active()).join("\n"))
     if (word === "note") return addNote(rest.join(" "))
@@ -2015,7 +2128,7 @@ export function App() {
 
   const textLine = (line: string): JSX.Element => {
     const v = view()
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents"].includes(v.name)) {
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "head" ? K9S.aqua : K9S.sky
       return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
@@ -2172,6 +2285,7 @@ export function App() {
       { title: "Allow changes (read-write)", footer: ":rw", value: "rw", category: "Safety" },
       { title: "Back to read-only", footer: ":ro", value: "ro", category: "Safety" },
       { title: "Audit trail: every action, checked for tampering", footer: ":audit", value: "audit", category: "Safety" },
+      { title: "Brain: incident history, last entry, to-do, search", footer: ":brain", value: "brain", category: "Incidents" },
       { title: "Incident: open, resume, resolve", footer: ":incident", value: "incident", category: "Incidents" },
       { title: "Incidents: the list and the numbers", footer: ":incidents", value: "incidents", category: "Incidents" },
       { title: "Post-mortem draft from the record", footer: ":pm", value: "pm", category: "Incidents" },
@@ -2489,6 +2603,8 @@ export function App() {
       <Show when={confirmReq()}>{untrack(() => <Confirm {...confirmReq()!} />)}</Show>
       <Show when={picker() === "init"}>{untrack(initPicker)}</Show>
       <Show when={picker() === "incident"}>{untrack(incidentPicker)}</Show>
+      <Show when={picker() === "brain"}>{untrack(brainPicker)}</Show>
+      <Show when={picker() === "lessons"}>{untrack(lessonsPicker)}</Show>
       <Show when={picker() === "todos"}>{untrack(todosPicker)}</Show>
       <Show when={cloudOpen()}>
         <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>

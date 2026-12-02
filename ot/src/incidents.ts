@@ -28,6 +28,9 @@ export type Incident = {
   root_cause: string
   summary: string
   tags: string[]
+  /** a person confirmed the cause: the incident is gold, trusted as a source */
+  confirmed: boolean
+  confirmed_by?: string
 }
 export type IncidentEvent = { id: string; incident_id: string; ts: string; kind: EventKind; actor: string; text: string; target: string; detail: Record<string, unknown>; audit_hash: string; session_id: string }
 export type Todo = { id: string; incident_id: string; text: string; done: boolean; ts: string }
@@ -69,6 +72,21 @@ const MIGRATIONS: string[] = [
    );
    CREATE INDEX incident_vec_inc_idx ON incident_vec(incident_id);
    CREATE INDEX incident_vec_model_idx ON incident_vec(model, dims);`,
+  // the medallion: bronze (what came in, redacted at write), silver (distilled and deduplicated, NOT yet trusted), gold
+  // (confirmed by a person). An incident is gold when its cause was confirmed.
+  `ALTER TABLE incident ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE incident ADD COLUMN confirmed_by TEXT NOT NULL DEFAULT '';
+   CREATE TABLE brain_raw (
+     id TEXT PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '',
+     text TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE INDEX brain_raw_idx ON brain_raw(processed, ts);
+   CREATE TABLE knowledge (
+     id TEXT PRIMARY KEY, tier TEXT NOT NULL DEFAULT 'silver', title TEXT NOT NULL, body TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',
+     ref TEXT NOT NULL DEFAULT '', text_hash TEXT NOT NULL UNIQUE, ts TEXT NOT NULL, confirmed_by TEXT NOT NULL DEFAULT ''
+   );
+   CREATE INDEX knowledge_tier_idx ON knowledge(tier, ts);
+   CREATE VIRTUAL TABLE knowledge_fts USING fts5(title, body, tokenize = 'porter unicode61');`,
 ]
 
 export function openStore(file = incidentsFile()): Store {
@@ -90,7 +108,7 @@ export function openStore(file = incidentsFile()): Store {
 }
 
 const now = () => new Date().toISOString()
-const rowToIncident = (r: any): Incident => ({ ...r, tags: JSON.parse(r.tags ?? "[]") })
+const rowToIncident = (r: any): Incident => ({ ...r, tags: JSON.parse(r.tags ?? "[]"), confirmed: !!r.confirmed })
 const rowToEvent = (r: any): IncidentEvent => ({ ...r, detail: JSON.parse(r.detail ?? "{}") })
 
 export class Store {

@@ -108,7 +108,7 @@ test("the store migrates once, is private to its owner, and a second open keeps 
   a.close()
   const b = openStore(file)
   expect(b.list()).toHaveLength(1)
-  expect((b.db.query("SELECT COUNT(*) AS n FROM schema_migration").get() as { n: number }).n).toBe(3)
+  expect((b.db.query("SELECT COUNT(*) AS n FROM schema_migration").get() as { n: number }).n).toBe(4)
   expect((statSync(file).mode & 0o777).toString(8)).toBe("600")
   b.close()
 })
