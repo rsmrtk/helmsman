@@ -6,7 +6,9 @@ import { theme } from "./theme"
 
 // The few services the pages ask their host for. hm is the host now, so these are small and local.
 
-export const VERSION = "2.0.0-dev"
+// The release build bakes the tag in (`bun build --define HM_VERSION=...`); a dev run reads package.json.
+declare const HM_VERSION: string | undefined
+export const VERSION: string = typeof HM_VERSION === "string" ? HM_VERSION : "2.0.0-dev"
 
 export function useSDK() {
   return { client: { experimental: { kube } } }

@@ -65,9 +65,15 @@ above are in one of them).
 
 ## Install
 
-You need a kubeconfig (anything `kubectl` can use). Then pick one way.
+You need a kubeconfig (anything `kubectl` can use) and `kubectl` on your `PATH`. Then pick one way.
 
-### With Go (recommended)
+> **helmsman 2.0** is a new program: the interface was rewritten on [OpenTUI](https://github.com/sst/opentui) (the
+> engine behind nami) and lives in [`ot/`](ot). It ships as one self-contained executable, `helmsman`, with `hm` as a
+> short alias. Homebrew and `make install` give you 2.0. The Go helmsman 1.x (the rest of this repository) had xray,
+> pulse, popeye, bookmarks, plugins, skins, `hm init` and `hm doctor`; those are **not in 2.0 yet**, and the sections
+> below marked *1.x* describe them. Build 1.x with `make install-go` (installs `helmsman-go`).
+
+### With Go (1.x)
 
 ```sh
 go install github.com/rsmrtk/helmsman@latest
@@ -85,14 +91,14 @@ export PATH="$PATH:$(go env GOPATH)/bin"     # add this line to ~/.zshrc or ~/.b
 ```sh
 git clone https://github.com/rsmrtk/helmsman.git
 cd helmsman
-make install                    # builds and copies helmsman to ~/.local/bin
+make install                    # needs Bun: builds helmsman 2.x, copies it and the hm alias to ~/.local/bin
 # or choose where it goes:  make install INSTALL_DIR=/usr/local/bin
 ```
 
 `~/.local/bin` must be on your `PATH` (it is on most Linux distributions; on macOS add
 `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`).
 
-### Your clusters
+### Your clusters (1.x)
 
 ```sh
 helmsman init                          # same as `init all`
@@ -123,7 +129,7 @@ replaces the [Nerd Font](https://www.nerdfonts.com/) icons with text. In a termi
 protocol (kitty; others are detected by asking the terminal) the glyph in the heading is drawn twice as big;
 `HELMSMAN_ICON_SCALE=1` turns that off, `3` or `4` makes it bigger. Below 45 columns the logo is plain text.
 
-### Something not working?
+### Something not working? (1.x)
 
 ```sh
 helmsman doctor              # kubeconfig, the cluster behind your context, terminal, Nerd Font, cloud CLIs

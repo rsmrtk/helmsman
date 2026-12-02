@@ -51,8 +51,13 @@ pushx:                   ## Push Docker image to registry
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":[^:]*?## "}; {printf "\033[38;5;69m%-30s\033[38;5;38m %s\033[0m\n", $$1, $$2}'
 
-install:                 ## Build helmsman and put it in $(INSTALL_DIR) (default ~/.local/bin)
+install:                 ## Build helmsman (the OpenTUI app in ot/) and put it in $(INSTALL_DIR) (default ~/.local/bin), with the hm alias
 	@mkdir -p $(INSTALL_DIR)
-	@CGO_ENABLED=${CGO_ENABLED} go build -ldflags "-w -s -X ${PACKAGE}/cmd.version=${VERSION} -X ${PACKAGE}/cmd.commit=${GIT_REV} -X ${PACKAGE}/cmd.date=${DATE}" -o $(INSTALL_DIR)/helmsman .
+	@cd ot && bun install --frozen-lockfile >/dev/null && HM_VERSION=$(VERSION) OUT=$(INSTALL_DIR)/helmsman bun run build.ts
 	@ln -sf helmsman $(INSTALL_DIR)/hm
 	@echo "installed $(INSTALL_DIR)/helmsman (+ hm alias)"
+
+install-go:              ## Build the old Go helmsman 1.x as $(INSTALL_DIR)/helmsman-go (no alias)
+	@mkdir -p $(INSTALL_DIR)
+	@CGO_ENABLED=${CGO_ENABLED} go build -ldflags "-w -s -X ${PACKAGE}/cmd.version=${VERSION} -X ${PACKAGE}/cmd.commit=${GIT_REV} -X ${PACKAGE}/cmd.date=${DATE}" -o $(INSTALL_DIR)/helmsman-go .
+	@echo "installed $(INSTALL_DIR)/helmsman-go"

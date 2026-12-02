@@ -1,5 +1,9 @@
 name: Release
 
+# helmsman 2.x is the OpenTUI app in ot/. Each platform builds its own single-file executable on a native runner (the
+# renderer is a native library, so cross-building is not an option) and the archives keep the names the Homebrew tap
+# reads: helmsman_<Os>_<arch>.tar.gz with `helmsman` inside, plus checksums.sha256.
+
 on:
   push:
     tags:
@@ -10,31 +14,91 @@ permissions:
   id-token: write   # keyless signing with cosign (the workflow's own identity, no stored key)
 
 jobs:
-  goreleaser:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { runner: macos-14,           os: Darwin, arch: arm64 }
+          - { runner: macos-15-intel,     os: Darwin, arch: amd64 }
+          - { runner: ubuntu-latest,      os: Linux,  arch: amd64 }
+          - { runner: ubuntu-24.04-arm,   os: Linux,  arch: arm64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
 
-      - name: Install Go
-        uses: actions/setup-go@v7.0.0
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+          bun-version: 1.4.2
 
-      # GoReleaser makes an SBOM per archive (`sboms:` in .goreleaser.yml) and needs syft on PATH; the runner has none.
+      - name: Install dependencies
+        working-directory: ot
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck and test
+        working-directory: ot
+        run: |
+          bunx tsc --noEmit
+          bun test
+
+      - name: Build
+        working-directory: ot
+        env:
+          HM_VERSION: ${{ github.ref_name }}
+          OUT: ./dist/helmsman
+        run: bun run build.ts
+
+      # The brew formula's own test runs `helmsman version`; run it here, from a directory that holds a hostile
+      # bunfig.toml, so a binary that reads config from the working directory fails the release instead of a user.
+      - name: Smoke test
+        working-directory: ot
+        run: |
+          mkdir -p /tmp/smoke && printf 'preload = ["./nope.ts"]\n' > /tmp/smoke/bunfig.toml
+          cd /tmp/smoke
+          out="$("$GITHUB_WORKSPACE/ot/dist/helmsman" version)"
+          echo "$out"
+          test "$out" = "helmsman ${GITHUB_REF_NAME}"
+
+      - name: Package
+        run: |
+          name="helmsman_${{ matrix.os }}_${{ matrix.arch }}"
+          mkdir -p "pkg/$name"
+          cp ot/dist/helmsman LICENSE NOTICE "pkg/$name/"
+          tar -C "pkg/$name" -czf "$name.tar.gz" .
+          ls -la "$name.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}_${{ matrix.arch }}
+          path: helmsman_${{ matrix.os }}_${{ matrix.arch }}.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz > checksums.sha256
+          cat checksums.sha256
+
       - name: Install cosign
         uses: sigstore/cosign-installer@v4.1.3
 
-      - name: Install syft
-        uses: anchore/sbom-action/download-syft@v0.20.0
+      - name: Sign the checksums
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle checksums.sha256.sigstore.json checksums.sha256
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
-        with:
-          version: "~> v2"
-          args: release --clean
+      - name: Publish
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes dist/*
