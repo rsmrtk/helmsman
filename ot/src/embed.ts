@@ -31,6 +31,13 @@ const PATTERNS: [RegExp, string][] = [
   [/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip]"],
 ]
 
+/** For text that goes to the MODEL (tool output): secrets only. IPs and names stay, because diagnosis needs them. */
+export function redactSecrets(text: string): string {
+  let out = text
+  for (const [re, to] of PATTERNS) if (to !== "[ip]") out = out.replace(re, to)
+  return out
+}
+
 export function redact(text: string): string {
   let out = text
   for (const [re, to] of PATTERNS) out = out.replace(re, to)

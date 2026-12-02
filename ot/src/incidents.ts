@@ -31,6 +31,7 @@ export type Incident = {
   /** a person confirmed the cause: the incident is gold, trusted as a source */
   confirmed: boolean
   confirmed_by?: string
+  confirmed_at?: string
 }
 export type IncidentEvent = { id: string; incident_id: string; ts: string; kind: EventKind; actor: string; text: string; target: string; detail: Record<string, unknown>; audit_hash: string; session_id: string }
 export type Todo = { id: string; incident_id: string; text: string; done: boolean; ts: string }
@@ -87,6 +88,11 @@ const MIGRATIONS: string[] = [
    );
    CREATE INDEX knowledge_tier_idx ON knowledge(tier, ts);
    CREATE VIRTUAL TABLE knowledge_fts USING fts5(title, body, tokenize = 'porter unicode61');`,
+  // when a person confirmed: gold ages (a cause confirmed a year ago may no longer hold on today's infrastructure)
+  `ALTER TABLE incident ADD COLUMN confirmed_at TEXT NOT NULL DEFAULT '';
+   ALTER TABLE knowledge ADD COLUMN confirmed_at TEXT NOT NULL DEFAULT '';
+   UPDATE incident SET confirmed_at = COALESCE(closed_at, opened_at) WHERE confirmed = 1;
+   UPDATE knowledge SET confirmed_at = ts WHERE tier = 'gold';`,
 ]
 
 export function openStore(file = incidentsFile()): Store {

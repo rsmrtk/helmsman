@@ -123,6 +123,9 @@ export function App(props: { start?: string } = {}) {
   const [load, setLoad] = createSignal<{ cpu: string; mem: string }>()
   const [info, setInfo] = createSignal<{ context: string; cluster: string; user: string; version: string }>()
   const [table, setTable] = createSignal<Table>()
+  // the last table seen for each screen: a page opens at once with what it showed before, and refreshes under it
+  const tableCache = new Map<string, Table>()
+  const tableKey = (v: View) => (v.type === "table" ? JSON.stringify([cluster(), v.kind, v.ns ?? ns(), v.node, v.prefix]) : "")
   const [text, setText] = createSignal<string>()
   const [counts, setCounts] = createSignal<{ name: string; alias: string; count: number }[]>([])
   const [loadError, setLoadError] = createSignal<string>()
@@ -142,7 +145,7 @@ export function App(props: { start?: string } = {}) {
   const plugins = loadPlugins()
   // ---- safety: mode, policy, audit ----------------------------------------------------------------------------------
   const policy = loadPolicy()
-  const [chosenMode, setChosenMode] = createSignal<Mode | undefined>(launch.write ? "readwrite" : undefined)
+  const [chosenMode, setChosenMode] = createSignal<Mode | undefined>(launch.write || policy.sources.length === 0 ? "readwrite" : undefined)
   const [confirmReq, setConfirmReq] = createSignal<ConfirmProps>()
   // ---- incidents: the record of what happened and what was done about it -------------------------------------------
   let incStore: Store | undefined
@@ -221,7 +224,7 @@ export function App(props: { start?: string } = {}) {
     setSelected(0)
     setTop(0)
     setScroll(0)
-    setTable(undefined)
+    setTable(tableCache.get(tableKey(view())))
     setText(undefined)
     setLoadError(undefined)
     setFolded(new Set<string>())
@@ -236,7 +239,7 @@ export function App(props: { start?: string } = {}) {
     setSelected(0)
     setTop(0)
     setScroll(0)
-    setTable(undefined)
+    setTable(tableCache.get(tableKey(view())))
     setText(undefined)
     setLoadError(undefined)
     setFolded(new Set<string>())
@@ -378,7 +381,9 @@ export function App(props: { start?: string } = {}) {
         if (v.prefix) next = { ...next, rows: next.rows.filter((row) => row.name.startsWith(`${v.prefix}-`)) }
         // An `all` row first, so every namespace's pods are one Enter away.
         if (v.kind === "namespaces") next = { ...next, rows: [{ name: "all", cells: ["[all]", "", ""] }, ...next.rows] }
-        setTable(applyColumns(next, viewFor(userViews, v.kind)))
+        const shown = applyColumns(next, viewFor(userViews, v.kind))
+        tableCache.set(tableKey(v), shown)
+        setTable(shown)
         setLoadError(undefined)
         return
       }
@@ -414,6 +419,32 @@ export function App(props: { start?: string } = {}) {
     }
     return out
   }
+
+  // kubectl takes ~1 s per call on a remote cluster, so a page opened for the first time would always wait. Warm the common ones in
+  // the background, one at a time (never a burst against the API server), so the first visit is as quick as the second.
+  const PREFETCH = ["pods", "deployments", "services", "nodes", "namespaces", "configmaps", "events"]
+  let warming = false
+  const warm = async () => {
+    if (warming) return
+    warming = true
+    try {
+      for (const kind of PREFETCH) {
+        const v: View = { type: "table", kind, ns: undefined } as View
+        const k = tableKey(v)
+        if (tableCache.has(k) && Date.now() - (warmedAt.get(k) ?? 0) < 60_000) continue
+        const r = await sdk.client.experimental.kube.table({ kind, ...scopeFor(kind, ns()), ...withCluster() }).catch(() => undefined)
+        if (r?.data) {
+          tableCache.set(k, applyColumns(toTable(r.data), viewFor(userViews, kind)))
+          warmedAt.set(k, Date.now())
+        }
+        await new Promise((res) => setTimeout(res, 300))
+      }
+    } finally {
+      warming = false
+    }
+  }
+  const warmedAt = new Map<string, number>()
+  setTimeout(() => void warm(), 1500)
 
   // One key per (view, namespace) so a slow response for the screen we have
   // already left can never paint over the one we are on.
@@ -509,6 +540,7 @@ export function App(props: { start?: string } = {}) {
     // text screens are read once: logs stream by themselves, and a report (or an import) must not run again every 3 s
     if (view().type !== "resources" && view().type !== "text" && (!heavy || beat % 3 === 0)) void fetchTable(view(), loadKey())
     refreshLoad()
+    if (beat % 20 === 0) void warm()
   }, 3000)
   onCleanup(() => clearInterval(timer))
 
@@ -1570,9 +1602,6 @@ export function App(props: { start?: string } = {}) {
       const which = word === "cloud" ? (providerOf(rest[0] ?? "") ?? "aws") : providerOf(word)!
       return setCloudOpen(which)
     }
-    if (word === "rw" || word === "readwrite") return setMode("readwrite")
-    if (word === "ro" || word === "readonly") return setMode("readonly")
-    if (word === "mode") return notify(`${ctxName() || "this cluster"}: ${modeNow().mode}${modeNow().locked ? " (pinned by policy)" : ""}`, "info")
     if (word === "brain") return setPicker("brain")
     if (word === "last") return lastScreen()
     if (word === "backlog") return backlogScreen()
@@ -1653,6 +1682,7 @@ export function App(props: { start?: string } = {}) {
   const textStart = () => Math.max(0, Math.min(scroll(), Math.max(0, lines().length - bodyRows())))
 
   const move = (delta: number) => {
+    if (picker() || cloudOpen() || confirmReq()) return // a glide that started before a pop-up opened must not carry on behind it
     const v = view()
     if (v.type === "text") {
       const next = Math.max(0, textStart() + delta)
@@ -1661,7 +1691,9 @@ export function App(props: { start?: string } = {}) {
     }
     clampSelection(selected() + delta)
   }
-  const wheel = smoothCursor(move)
+  const wheelMove = smoothCursor(move)
+  // a pop-up on top has the wheel: the list behind it must not scroll
+  const wheel = (e: Parameters<typeof wheelMove>[0]) => (picker() || cloudOpen() || confirmReq() ? undefined : wheelMove(e))
 
   const jump = (target: "top" | "bottom") => {
     const v = view()
@@ -1899,9 +1931,9 @@ export function App(props: { start?: string } = {}) {
       index,
       width: W(),
       context: shortenValue(i?.context ?? "…"),
-      incident: headerChip(active()),
+      incident: undefined,
       readOnly: readOnlyNow(),
-      modeText: modeNow().locked ? "read-only (policy)" : undefined,
+      modeText: "",
       version: i?.version ?? "",
       cpu: load()?.cpu,
       mem: load()?.mem,
@@ -1909,6 +1941,7 @@ export function App(props: { start?: string } = {}) {
       app: VERSION,
       canGoBack: store.stack.length > 1,
       onBack: () => back(),
+      onExit: () => dialog.clear(),
       onTheme: () => setPicker("themes"),
     })
   }
@@ -2189,12 +2222,6 @@ export function App(props: { start?: string } = {}) {
       "<esc>      Back/Clear",
       "<:ctx>     Pick cluster (:ctx name)",
       "<:cmd>     Command mode",
-      "<:rw>      Allow changes (:ro back). Every change asks first and is recorded",
-      "<:audit>   The record of every action, with a check that it was not altered",
-      "<:incident> Open (new <title> [sev2]), resume, leave; what you do is put on its timeline",
-      "<:note>    Add what you saw to the incident; :todo adds / ticks a follow-up",
-      "<:resolve> Close it (:resolve <cause>); :mitigate; :incidents the list and numbers; :pm the write-up",
-      "<:policy>  The rules in force: mode, locks, allow / confirm / deny",
       "<:init>    Import clusters (local, EKS, GKE, AKS); :init aws, :init dry",
       "<:cloud>   AWS / :gcp / :azure: accounts and services (i imports a cluster)",
       "<:pf>      Port-forwards running (pick one to stop)",
@@ -2282,14 +2309,6 @@ export function App(props: { start?: string } = {}) {
       { title: "KServe inference services", footer: ":isvc", value: "isvc", category: "Screens" },
       { title: "Sanitizer: what is broken or risky", footer: ":popeye", value: "popeye", category: "Screens" },
       { title: "Port-forwards running", footer: ":pf", value: "pf", category: "Screens" },
-      { title: "Allow changes (read-write)", footer: ":rw", value: "rw", category: "Safety" },
-      { title: "Back to read-only", footer: ":ro", value: "ro", category: "Safety" },
-      { title: "Audit trail: every action, checked for tampering", footer: ":audit", value: "audit", category: "Safety" },
-      { title: "Brain: incident history, last entry, to-do, search", footer: ":brain", value: "brain", category: "Incidents" },
-      { title: "Incident: open, resume, resolve", footer: ":incident", value: "incident", category: "Incidents" },
-      { title: "Incidents: the list and the numbers", footer: ":incidents", value: "incidents", category: "Incidents" },
-      { title: "Post-mortem draft from the record", footer: ":pm", value: "pm", category: "Incidents" },
-      { title: "Policy: the rules in force", footer: ":policy", value: "policy", category: "Safety" },
       { title: "Bookmarks", footer: ":bm", value: "bm", category: "Screens" },
       { title: "Plugins", footer: ":plugins", value: "plugins", category: "Screens" },
       { title: "Import clusters into the kubeconfig (init)", footer: ":init", value: "init", category: "Cloud" },

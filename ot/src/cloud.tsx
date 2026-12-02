@@ -554,6 +554,7 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
       app: VERSION,
       canGoBack: store.stack.length > 1,
       onBack: () => back(),
+      onExit: () => dialog.clear(),
       onTheme: () => setPicker("themes"),
     })
   }

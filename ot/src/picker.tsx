@@ -3,6 +3,7 @@ import { RGBA, TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import { theme } from "./theme"
 import { click, once } from "./mouse"
+import { smoothCursor } from "./smooth-scroll"
 
 // A pop-up list over whatever is on screen: dimmed backdrop, a panel with the title and "esc", a search field, grouped
 // rows with the highlighted one filled, and a footer of hints. It is the one shape every picker in hm takes (the
@@ -125,10 +126,16 @@ export function Picker<T>(props: {
   const height = () => Math.max(4, Math.min(Math.floor(dimensions().height / 2), 18))
   const width = () => Math.min(64, dimensions().width - 4)
 
+  // the wheel scrolls THIS list (with the same glide as everywhere); nothing behind the pop-up hears it
+  const wheel = smoothCursor((delta: number) => move(index() + delta))
   return (
     <box
       position="absolute"
       zIndex={3000}
+      onMouseScroll={(e: { stopPropagation?: () => void }) => {
+        e.stopPropagation?.()
+        wheel(e as never)
+      }}
       left={0}
       top={0}
       width={dimensions().width}

@@ -62,3 +62,21 @@ test("the menu numbers, the last entry and the open to-dos", () => {
   expect(b.openTodos().map((t) => t.text)).toEqual(["raise coredns replicas"])
   expect(b.overview()).toMatchObject({ incidents: 1, open: 1, todosOpen: 1, confirmed: 0 })
 })
+
+test("gold is flagged when it is from another cluster or older than the TTL, and ranks below fresh in-scope gold", async () => {
+  const b = mk()
+  const mkGold = (title: string, context: string) => {
+    const i = b.store.open({ title, context, namespace: "shop" })
+    b.store.update(i.id, { root_cause: "memory limit too low for checkout" })
+    b.confirmIncident(i.id, "me")
+    return i
+  }
+  mkGold("checkout evicted oom", "prod-a")
+  const old = mkGold("checkout evicted oom again", "prod-b")
+  b.store.db.query("UPDATE incident SET confirmed_at = '2020-01-01T00:00:00Z' WHERE id = ?").run(old.id)
+  const r = await b.recall("checkout evicted oom", undefined, { context: "prod-a", namespace: "shop" })
+  const gold = r.hits.filter((h) => h.tier === "gold")
+  expect(gold[0]!.note).toBeUndefined()
+  expect(gold[1]!.note).toContain("other cluster")
+  expect(gold[1]!.note).toContain("stale")
+})

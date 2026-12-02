@@ -1,4 +1,5 @@
-import type { JSX } from "solid-js"
+import { createSignal, type JSX } from "solid-js"
+import { theme } from "./theme"
 import type { ColorInput } from "@opentui/core"
 import { K9S } from "./model"
 import { click } from "./mouse"
@@ -60,6 +61,7 @@ export function headerLine(input: {
   canGoBack: boolean
   onBack: () => void
   onTheme: () => void
+  onExit?: () => void
   /** the chip at the left of the second row; "helmsman" for clusters, "aws" for /cloud */
   name?: string
   /** second row: plain text instead of the CPU / MEM bars (used where there is no cluster load) */
@@ -69,17 +71,7 @@ export function headerLine(input: {
 }): JSX.Element {
   const centred = (text: string) => " ".repeat(Math.max(0, Math.floor((input.width - text.length) / 2)))
   // Row 0: a back arrow at the left and a theme button at the right, both clickable.
-  if (input.index === 0)
-    return (
-      <box flexDirection="row" justifyContent="space-between" width={input.width} paddingLeft={1} paddingRight={1}>
-        <text wrapMode="none" fg={input.canGoBack ? K9S.white : K9S.slate} onMouseUp={click(() => input.canGoBack && input.onBack())}>
-          {" ‹ back "}
-        </text>
-        <text wrapMode="none" fg={K9S.slate} onMouseUp={click(() => input.onTheme())}>
-          {" ◐ theme "}
-        </text>
-      </box>
-    )
+  if (input.index === 0) return <TopButtons input={input} />
   // the fifth row is free: it carries the incident being worked on, so it is never forgotten that what you do is being recorded
   if (input.index === 4)
     return input.incident ? (
@@ -260,5 +252,30 @@ export function flashLine(input: { width: number; flash: Flash | undefined }): J
       <span>{" ".repeat(left)}</span>
       <span style={{ fg: input.flash.error ? K9S.orangeRed : K9S.navajo, bold: input.flash.error }}>{input.flash.text}</span>
     </text>
+  )
+}
+
+// back / theme / exit: the one under the pointer is filled with the theme's own selection colours, like a picker row
+function TopButtons(props: { input: { width: number; canGoBack: boolean; onBack: () => void; onTheme: () => void; onExit?: () => void } }): JSX.Element {
+  const [hot, setHot] = createSignal("")
+  const btn = (id: string, label: string, enabled: boolean, run: () => void) => (
+    <text
+      wrapMode="none"
+      fg={hot() === id && enabled ? theme.selectedListItemText : enabled ? K9S.white : K9S.slate}
+      bg={hot() === id && enabled ? theme.primary : undefined}
+      onMouseMove={() => setHot(id)}
+      onMouseOut={() => hot() === id && setHot("")}
+      onMouseUp={click(() => enabled && run())}>
+      {label}
+    </text>
+  )
+  return (
+    <box flexDirection="row" justifyContent="space-between" width={props.input.width} paddingLeft={1} paddingRight={1}>
+      {btn("back", " ‹ back ", props.input.canGoBack, props.input.onBack)}
+      <box flexDirection="row">
+        {btn("theme", " ◐ theme ", true, props.input.onTheme)}
+        {props.input.onExit ? btn("exit", " ✕ exit ", true, props.input.onExit) : null}
+      </box>
+    </box>
   )
 }
