@@ -5,7 +5,8 @@ import { TextAttributes } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { execFile } from "node:child_process"
 import { runInteractive } from "./shims"
-import { kubectl, streamLogs } from "./kube"
+import { spawn } from "node:child_process"
+import { explain, kubectl, streamLogs } from "./kube"
 import {
   HEADER_ROWS,
   bottomBorder as chromeBottomBorder,
@@ -21,7 +22,7 @@ import {
   type Hotkey,
 } from "./chrome"
 import { Picker, type PickerItem } from "./picker"
-import { THEME_NAMES, nextTheme, setTheme, themeName } from "./theme"
+import { themeNames, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
 import {
   CLUSTER_SCOPED,
@@ -123,7 +124,7 @@ export function App() {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | undefined>()
   // port-forward: the pod being forwarded and the ports it declares (every container, TCP only)
   const [forwardTo, setForwardTo] = createSignal<{ ns: string; pod: string; ports: PickerItem<string>[] }>()
   const say = (message: string, error = false) => {
@@ -138,6 +139,17 @@ export function App() {
     flashTimer = setTimeout(() => setFlash(undefined), error ? 6000 : 3000)
   }
   onCleanup(() => flashTimer && clearTimeout(flashTimer))
+
+  // A pop-up in the corner for things that happen off-screen (a port-forward came up, text was copied), as in nami:
+  // it fades by itself and never takes the keyboard.
+  const [popup, setPopup] = createSignal<{ text: string; kind: "success" | "error" | "info" }>()
+  let popupTimer: ReturnType<typeof setTimeout> | undefined
+  const notify = (text: string, kind: "success" | "error" | "info" = "info", ms = kind === "error" ? 7000 : 3500) => {
+    if (popupTimer) clearTimeout(popupTimer)
+    setPopup({ text, kind })
+    popupTimer = setTimeout(() => setPopup(undefined), ms)
+  }
+  onCleanup(() => popupTimer && clearTimeout(popupTimer))
 
   const patchView = (patch: Record<string, unknown>) => {
     const index = store.stack.length - 1
@@ -547,14 +559,72 @@ export function App() {
     setPicker("ports")
   }
 
-  const runForward = (forNs: string, pod: string, spec: string) => {
-    if (!/^\d{1,5}(:\d{1,5})?$/.test(spec)) return say(`"${spec}" is not a port: use 8080 or local:remote (8080:80)`, true)
-    const [local, remote = local] = spec.split(":")
-    const ctx = cluster() ? `--context=${cluster()} ` : ""
-    // the screen is handed over, so a failure (a busy local port, a pod that went away) is held on screen to be read
-    const script = `echo "forwarding localhost:${local} -> ${pod}:${remote} (ctrl-c to stop)"; kubectl ${ctx}-n ${forNs} port-forward ${pod} ${local}:${remote}; code=$?; [ $code -eq 0 ] || { echo; echo "port-forward stopped (exit $code)"; sleep 4; }`
-    void runInteractive({ renderer, command: "sh", args: ["-c", script] }).catch((error: unknown) => say(error instanceof Error ? error.message : String(error), true))
+  // Port-forwards run in the background: hm stays on screen, a pop-up says when the tunnel is up (or why it is not),
+  // and `:pf` lists the running ones and stops them. They all end when hm does.
+  type Forward = { id: number; ns: string; pod: string; local: string; remote: string; stop: () => void }
+  const [forwards, setForwards] = createSignal<Forward[]>([])
+  let forwardId = 0
+  const stopAllForwards = () => forwards().forEach((f) => f.stop())
+  onCleanup(stopAllForwards)
+  process.once("exit", stopAllForwards)
+
+  // kubectl's own words for why it stopped: its last `error:` line, else the explained first line
+  const forwardError = (stderr: string) => {
+    const line = stderr.split("\n").map((l) => l.trim()).filter((l) => /^error:/i.test(l)).at(-1)
+    return (line ?? explain(stderr, cluster() || undefined)).replace(/^error:\s*/i, "")
   }
+
+  const runForward = (forNs: string, pod: string, spec: string) => {
+    if (!/^\d{1,5}(:\d{1,5})?$/.test(spec)) return notify(`"${spec}" is not a port: use 8080 or local:remote (8080:80)`, "error")
+    const [local, remote = local] = spec.split(":") as [string, string?]
+    const remotePort = remote ?? local
+    if (forwards().some((f) => f.local === local)) return notify(`localhost:${local} is already forwarded here: stop it with :pf first`, "error")
+    const args = [...(cluster() ? [`--context=${cluster()}`] : []), "-n", forNs, "port-forward", pod, `${local}:${remotePort}`]
+    const child = spawn("kubectl", args, { stdio: ["ignore", "pipe", "pipe"] })
+    let stderr = ""
+    let up = false
+    let stopped = false
+    const entry: Forward = {
+      id: ++forwardId,
+      ns: forNs,
+      pod,
+      local,
+      remote: remotePort,
+      stop: () => {
+        stopped = true
+        child.kill()
+      },
+    }
+    setForwards((list) => [...list, entry])
+    child.stdout.on("data", (chunk) => {
+      if (up || !/Forwarding from/.test(String(chunk))) return
+      up = true
+      notify(`Forwarded  localhost:${local} → ${pod}:${remotePort}`, "success")
+    })
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)))
+    child.on("error", (error) => notify(error.message.includes("ENOENT") ? "kubectl is not installed" : error.message, "error"))
+    child.on("close", () => {
+      setForwards((list) => list.filter((f) => f.id !== entry.id))
+      if (stopped) return
+      notify(up ? `Port-forward localhost:${local} stopped: ${forwardError(stderr)}` : `Port-forward to ${pod}:${remotePort} failed: ${forwardError(stderr)}`, "error")
+    })
+  }
+
+  const forwardsPicker = (): JSX.Element => (
+    <Picker
+      title="Port-forwards"
+      placeholder="Pick one to stop it"
+      items={forwards().map((f) => ({ title: `localhost:${f.local} → ${f.pod}:${f.remote}`, footer: f.ns, value: String(f.id) }))}
+      onClose={() => setPicker(undefined)}
+      onSelect={(item) => {
+        setPicker(undefined)
+        const found = forwards().find((f) => String(f.id) === item.value)
+        if (!found) return
+        found.stop()
+        notify(`Stopped  localhost:${found.local} → ${found.pod}:${found.remote}`, "info")
+      }}
+    />
+  )
 
   const podShell = (row: Row, mode: "shell" | "attach" | "forward") => {
     if (mode === "forward") return void forwardPorts(row)
@@ -679,7 +749,11 @@ export function App() {
       return setPicker("themes")
     }
     if (["alias", "aliases", "a"].includes(word)) return push({ type: "resources" })
-    if (["xray", "pulse", "popeye", "pf", "portforward", "pu", "dir"].includes(word))
+    if (["pf", "portforward", "portforwards", "forwards", "pu"].includes(word)) {
+      if (!forwards().length) return notify("No port-forwards are running. Press p on a pod to start one.", "info")
+      return setPicker("forwards")
+    }
+    if (["xray", "pulse", "popeye", "dir"].includes(word))
       return say(`:${word} is not available in nami's /k8s browser.`, true)
     if (resolveKind(word).kind === "contexts") {
       // `:ctx` lists the clusters, `:ctx name` jumps straight into one.
@@ -705,7 +779,7 @@ export function App() {
   const copy = (value: string, label: string) => {
     if (!clipboard.write) return say("Clipboard not available.", true)
     void clipboard.write(value).then(
-      () => say(`${label} copied to clipboard`),
+      () => notify(`${label} copied to clipboard`, "success", 2500),
       (error) => toast.error(error),
     )
   }
@@ -1322,7 +1396,7 @@ export function App() {
       <Picker
         title="Themes"
         placeholder="Search a theme"
-        items={THEME_NAMES.map((name) => ({ title: name, value: name, current: name === before }))}
+        items={themeNames().map((name) => ({ title: name, value: name, current: name === before }))}
         onMove={(item) => void setTheme(item.value, false)}
         onClose={() => {
           setTheme(before, false)
@@ -1432,6 +1506,27 @@ export function App() {
       <Show when={picker() === "commands"}>{commandsPicker()}</Show>
       <Show when={picker() === "themes"}>{themesPicker()}</Show>
       <Show when={picker() === "ports" && forwardTo()}>{portsPicker()}</Show>
+      <Show when={picker() === "forwards"}>{forwardsPicker()}</Show>
+      <Show when={popup()}>
+        <box
+          position="absolute"
+          zIndex={2500}
+          top={1}
+          right={2}
+          maxWidth={Math.max(20, Math.min(64, W() - 4))}
+          backgroundColor={K9S.raised}
+          border={["left"]}
+          borderColor={popup()!.kind === "success" ? K9S.navajo : popup()!.kind === "error" ? K9S.orangeRed : K9S.aqua}
+          paddingLeft={2}
+          paddingRight={2}
+          paddingTop={1}
+          paddingBottom={1}
+        >
+          <text wrapMode="word" fg={K9S.white}>
+            {popup()!.text}
+          </text>
+        </box>
+      </Show>
       <Show when={picker() === "actions"}>{actionsPicker()}</Show>
       <Show when={picker() === "command"}>{commandPalette()}</Show>
     </box>

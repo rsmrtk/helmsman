@@ -1,6 +1,8 @@
 import { RGBA } from "@opentui/core"
 import { createSignal } from "solid-js"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { SKINS } from "./skins-data"
+import { SKIN_NAMES, skinToTheme } from "./skins"
 import { homedir } from "node:os"
 import path from "node:path"
 import aura from "./themes/aura.json" with { type: "json" }
@@ -175,16 +177,36 @@ const saved = (() => {
   }
 })()
 
-const [name, setName] = createSignal(THEME_JSON[saved] ? saved : "rsmrtk")
+// k9s skins are themes too: the bundled ones as `k9s:<name>`, and any *.yaml in ~/.config/hm/skins (or k9s's own
+// skins folder), by file name. A skin that cannot be read is simply not listed.
+const userSkins = (() => {
+  const found: Record<string, string> = {}
+  const base = process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config")
+  for (const dir of [path.join(base, "k9s", "skins"), path.join(base, "hm", "skins")]) {
+    try {
+      for (const entry of readdirSync(dir)) if (/\.ya?ml$/.test(entry)) found[`skin:${entry.replace(/\.ya?ml$/, "")}`] = readFileSync(path.join(dir, entry), "utf8")
+    } catch {}
+  }
+  return found
+})()
+const skinSource = (n: string) => (n.startsWith("k9s:") ? SKINS[n.slice(4)] : userSkins[n])
+export const skinNames = () => [...SKIN_NAMES.map((n) => `k9s:${n}`), ...Object.keys(userSkins)]
+export const themeNames = () => [...THEME_NAMES, ...skinNames()]
+const known = (n: string) => !!THEME_JSON[n] || !!skinSource(n)
+
+const [name, setName] = createSignal(known(saved) ? saved : "rsmrtk")
 const cache = new Map<string, Theme>()
 const resolved = (n: string) => {
-  if (!cache.has(n)) cache.set(n, resolveTheme(THEME_JSON[n]!, "dark"))
+  if (!cache.has(n)) {
+    const json = THEME_JSON[n] ?? skinToTheme(skinSource(n) ?? "") ?? THEME_JSON.rsmrtk!
+    cache.set(n, resolveTheme(json as any, "dark"))
+  }
   return cache.get(n)!
 }
 
 export const themeName = name
 export function setTheme(next: string, persist = true): boolean {
-  if (!THEME_JSON[next]) return false
+  if (!known(next)) return false
   setName(next)
   if (!persist) return true
   try {
@@ -194,7 +216,8 @@ export function setTheme(next: string, persist = true): boolean {
   return true
 }
 export function nextTheme(): string {
-  const next = THEME_NAMES[(THEME_NAMES.indexOf(name()) + 1) % THEME_NAMES.length]!
+  const all = themeNames()
+  const next = all[(all.indexOf(name()) + 1) % all.length]!
   setTheme(next)
   return next
 }
