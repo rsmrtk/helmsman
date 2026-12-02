@@ -19,7 +19,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { runner: macos-14,           os: Darwin, arch: arm64 }
+          - { runner: macos-15,           os: Darwin, arch: arm64 }
           - { runner: macos-15-intel,     os: Darwin, arch: amd64 }
           - { runner: ubuntu-latest,      os: Linux,  arch: amd64 }
           - { runner: ubuntu-24.04-arm,   os: Linux,  arch: arm64 }
