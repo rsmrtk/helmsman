@@ -47,6 +47,7 @@ export function Picker<T>(props: {
   // a list row picked by a mouse whose release arrives twice must still pick once
   const select = once((item: PickerItem<T>) => props.onSelect(item))
   const close = once(() => props.onClose())
+  const [escHot, setEscHot] = createSignal(false)
   const [query, setQuery] = createSignal("")
   const [index, setIndex] = createSignal(Math.max(0, props.items.findIndex((item) => item.current)))
   let scroll: ScrollBoxRenderable | undefined
@@ -151,7 +152,20 @@ export function Picker<T>(props: {
             <text fg={theme.text} attributes={TextAttributes.BOLD}>
               {props.title}
             </text>
-            <text fg={theme.textMuted} onMouseUp={click(() => close())}>esc</text>
+            <box
+              flexShrink={0}
+              paddingLeft={1}
+              paddingRight={1}
+              backgroundColor={escHot() ? theme.primary : undefined}
+              onMouseMove={() => !escHot() && setEscHot(true)}
+              onMouseOver={() => setEscHot(true)}
+              onMouseOut={() => setEscHot(false)}
+              onMouseUp={click(() => close())}
+            >
+              <text wrapMode="none" fg={escHot() ? theme.selectedListItemText : theme.textMuted}>
+                esc
+              </text>
+            </box>
           </box>
           <box paddingTop={1} flexDirection="row">
             <text fg={query() ? theme.text : theme.textMuted}>{query() || props.placeholder || "Search"}</text>
