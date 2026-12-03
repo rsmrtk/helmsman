@@ -39,6 +39,8 @@ import {
   topBorder as chromeTopBorder,
   type Flash,
   type Hotkey,
+  SORT_KEY,
+  favouriteOf,
 } from "./chrome"
 import { Picker, type PickerItem } from "./picker"
 import { themeNames, nextTheme, setTheme, themeName } from "./theme"
@@ -185,7 +187,7 @@ export function App(props: { start?: string } = {}) {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | "brain" | "lessons" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "sort" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | "brain" | "lessons" | undefined>()
   // port-forward: the pod being forwarded and the ports it declares (every container, TCP only)
   const [forwardTo, setForwardTo] = createSignal<{ ns: string; pod: string; ports: PickerItem<string>[] }>()
   const say = (message: string, error = false) => {
@@ -1828,10 +1830,12 @@ export function App(props: { start?: string } = {}) {
       if (sc.ctrl ? evt.ctrl && name === sc.key.toLowerCase() : !evt.ctrl && (seq === sc.key || (sc.key >= "0" && sc.key <= "9" && evt.shift && name === sc.key))) return runCommand(h.command)
     }
 
-    // Namespace hotkeys: 0 = all, 1..9 = favourites.
+    // Number keys: 0 = all, 1, 2 and 4..9 = favourite namespaces, 3 = Sort (the pop-up lists this page's columns).
+    if (seq === SORT_KEY && (v.type === "table" || v.type === "containers")) return setPicker("sort")
+    if (seq === SORT_KEY && v.type !== "text" && v.type !== "help") return say("Nothing to sort on this page.", true)
     if (seq && /^[0-9]$/.test(seq) && v.type !== "text" && v.type !== "help") {
-      const list = favorites()
-      const chosen = list[Number(seq)]
+      const favourite = favouriteOf(Number(seq))
+      const chosen = favourite === undefined ? undefined : favorites()[favourite]
       if (chosen) useNamespace(chosen)
       return
     }
@@ -1940,6 +1944,7 @@ export function App(props: { start?: string } = {}) {
       cpu: load()?.cpu,
       mem: load()?.mem,
       numbers: favorites(),
+      sort: view().type === "table" || view().type === "containers",
       app: VERSION,
       canGoBack: store.stack.length > 1,
       onBack: () => back(),
@@ -2197,6 +2202,7 @@ export function App(props: { start?: string } = {}) {
     const resource = [
       "<0>        all",
       "<1>        favourite namespace",
+      "<3>        Sort (pick the column)",
       "<c>        Copy name",
       "<n>        Copy namespace",
       "<d>        Describe",
@@ -2418,6 +2424,25 @@ export function App(props: { start?: string } = {}) {
       />
     )
   }
+  // The pop-up behind the 3 key, on every table page: one row per column of THIS page (a namespace on pods, a status, a node group,
+  // an age...), the one in use marked with its direction. Choosing it sorts by it; choosing it again flips the direction.
+  const sortPicker = (): JSX.Element => {
+    const t = table()
+    const now = sort()
+    return (
+      <Picker
+        title="Sort by"
+        placeholder="Search a column"
+        items={(t?.columns ?? []).map((column) => ({ title: column, value: column, current: now?.column === column, footer: now?.column === column ? (now.desc ? "descending: choose again for ascending" : "ascending: choose again for descending") : undefined }))}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          toggleSort(item.value)
+        }}
+      />
+    )
+  }
+
   const themesPicker = (): JSX.Element => {
     const before = themeName()
     return (
@@ -2617,6 +2642,7 @@ export function App(props: { start?: string } = {}) {
       {crumbs()}
       {flashLine()}
       <Show when={picker() === "commands"}>{untrack(commandsPicker)}</Show>
+      <Show when={picker() === "sort"}>{untrack(sortPicker)}</Show>
       <Show when={picker() === "themes"}>{untrack(themesPicker)}</Show>
       <Show when={picker() === "ports" && forwardTo()}>{untrack(portsPicker)}</Show>
       <Show when={picker() === "forwards"}>{untrack(forwardsPicker)}</Show>

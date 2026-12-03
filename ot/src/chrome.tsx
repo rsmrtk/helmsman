@@ -44,6 +44,12 @@ function bar(value: string | undefined, width = 14): JSX.Element {
   )
 }
 
+// The number keys: 0, 1, 2 pick favourites (a namespace, a region), 3 is Sort on every page, and 4..9 carry on with the favourites. So
+// favourite number 3 is reached with the key 4, and so on. One place decides it, so the header and the key handlers cannot disagree.
+export const SORT_KEY = "3"
+export const digitOf = (favourite: number) => (favourite < 3 ? favourite : favourite + 1)
+export const favouriteOf = (digit: number): number | undefined => (digit === 3 ? undefined : digit < 3 ? digit : digit - 1)
+
 export function headerLine(input: {
   index: number
   width: number
@@ -57,6 +63,8 @@ export function headerLine(input: {
   cpu?: string
   mem?: string
   numbers: string[]
+  /** the `3 sort` hint; shown unless a page has nothing to sort */
+  sort?: boolean
   app: string
   canGoBack: boolean
   onBack: () => void
@@ -117,15 +125,17 @@ export function headerLine(input: {
       </text>
     )
   }
-  const shown = input.numbers.slice(0, 9)
-  const plain = shown.map((name, key) => `${key} ${name}   `).join("")
+  const shown = input.numbers.slice(0, 8).map((name, favourite) => ({ digit: digitOf(favourite), name }))
+  if (input.sort !== false) shown.splice(3, 0, { digit: 3, name: "sort" })
+  shown.sort((a, b) => a.digit - b.digit)
+  const plain = shown.map(({ digit, name }) => `${digit} ${name}   `).join("")
   return (
     <text wrapMode="none">
       <span>{centred(plain)}</span>
-      {shown.map((name, key) => (
+      {shown.map(({ digit, name }) => (
         <>
-          <span style={{ fg: PAL.fuchsia, bold: true }}>{String(key)}</span>
-          <span style={{ fg: PAL.white }}>{" " + name}</span>
+          <span style={{ fg: digit === 3 ? PAL.sky : PAL.fuchsia, bold: true }}>{String(digit)}</span>
+          <span style={{ fg: digit === 3 ? PAL.sky : PAL.white }}>{" " + name}</span>
           <span style={{ fg: PAL.slate }}>{"   "}</span>
         </>
       ))}

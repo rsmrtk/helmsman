@@ -15,6 +15,8 @@ import {
   sideLine as chromeSideLine,
   topBorder as chromeTopBorder,
   type Flash,
+  SORT_KEY,
+  favouriteOf,
 } from "./chrome"
 import { PAL, defaultSort, filterRows, isRightAligned, sortRows, toTable, type Row, type Sort, type Table } from "./model"
 import { Picker, type PickerItem } from "./picker"
@@ -93,7 +95,7 @@ export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
   const [loadError, setLoadError] = createSignal<string>()
   const [flash, setFlash] = createSignal<Flash | undefined>({ text: "Viewing aws services — :gcp and :azure switch the cloud" })
   const [prompt, setPrompt] = createSignal<{ kind: "/"; value: string }>()
-  const [picker, setPicker] = createSignal<"commands" | "themes" | "command" | "regions" | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "sort" | "themes" | "command" | "regions" | undefined>()
   const [selected, setSelected] = createSignal(0)
   const [top, setTop] = createSignal(0)
   const [store, setStore] = createStore<{ stack: View[] }>({ stack: [{ type: "services" }] })
@@ -405,10 +407,13 @@ export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
     if (evt.ctrl && name === "r") return void load(loadKey())
     if (name === "q" && !evt.ctrl) return back()
 
-    // Region keys: 0 = the CLI's default, 1..5 = favourites, 6 = the list of every region.
-    if (provider() === "aws" && seq === "6") return setPicker("regions")
+    // Region keys: 0 = the CLI's default, 1, 2, 4, 5, 6 = favourites, 7 = the list of every region, 3 = Sort (every page).
+    if (seq === SORT_KEY && view().type === "table") return setPicker("sort")
+    if (seq === SORT_KEY) return say("Nothing to sort on this page.", true)
+    if (provider() === "aws" && seq === "7") return setPicker("regions")
     if (provider() === "aws" && seq && /^[0-9]$/.test(seq)) {
-      const chosen = REGIONS[Number(seq)]
+      const favourite = favouriteOf(Number(seq))
+      const chosen = favourite === undefined ? undefined : REGIONS[favourite]
       if (chosen) useRegion(chosen)
       return
     }
@@ -487,6 +492,23 @@ export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
     />
   )
 
+  const sortPicker = (): JSX.Element => {
+    const t = table()
+    const now = sort()
+    return (
+      <Picker
+        title="Sort by"
+        placeholder="Search a column"
+        items={(t?.columns ?? []).map((column) => ({ title: column, value: column, current: now?.column === column, footer: now?.column === column ? (now.desc ? "descending: choose again for ascending" : "ascending: choose again for descending") : undefined }))}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          toggleSort(item.value)
+        }}
+      />
+    )
+  }
+
   const regionsPicker = (): JSX.Element => {
     const now = regionName()
     return (
@@ -551,6 +573,7 @@ export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
       detail: `${i?.profile ?? "…"}  ${regionName()}`,
       subline: ((i?.identity ?? "").split(":").at(-1) ?? "") || "",
       numbers: provider() === "aws" ? [...REGIONS, "more…"] : [],
+      sort: view().type === "table",
       app: VERSION,
       canGoBack: store.stack.length > 1,
       onBack: () => back(),
@@ -715,6 +738,7 @@ export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
       {chromeFlashLine({ width: W(), flash: flash() })}
       <Show when={picker() === "commands"}>{untrack(commandsPicker)}</Show>
       <Show when={picker() === "themes"}>{untrack(themesPicker)}</Show>
+      <Show when={picker() === "sort"}>{untrack(sortPicker)}</Show>
       <Show when={picker() === "regions"}>{untrack(regionsPicker)}</Show>
       <Show when={picker() === "command"}>{untrack(commandPalette)}</Show>
     </box>
