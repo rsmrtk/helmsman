@@ -92,3 +92,27 @@ test("a pod that is not ready itself is not called the only ready replica", () =
   expect(text(a)).toContain("not ready itself")
   expect(text(a)).not.toContain("only ready replica")
 })
+
+test("a list that could not be read is a gap, never an empty cluster: a drain is not called harmless", async () => {
+  const get = async (args: string[]) => {
+    if (args[1] === "node") return node("n1")
+    if (args[1] === "nodes") return { items: [node("n1"), node("n2")] }
+    throw new Error("forbidden") // pods and PDBs cannot be listed
+  }
+  const a = await assess("nodes", "n1", undefined, get)
+  expect(a.level).not.toBe("low")
+  expect(text(a)).toContain("could not read")
+  expect(text(a)).toContain("pods")
+})
+
+test("a ReplicaSet owned by a Deployment is made again, and expression-only selectors are not counted as zero pods", () => {
+  const rs = { metadata: { name: "api-7", uid: "r1", ownerReferences: [{ kind: "Deployment", name: "api", controller: true }] }, spec: { selector: { matchLabels: { app: "api" } } } }
+  const owned = assessWorkload("replicaset", rs, [pod("a"), pod("b")], [])
+  expect(owned.level).toBe("medium")
+  expect(text(owned)).toContain("will create them again")
+  expect(text(owned)).not.toContain("nothing recreates")
+  const expr = { metadata: { name: "web" }, spec: { selector: { matchExpressions: [{ key: "app", operator: "In", values: ["web"] }] } } }
+  const unknown = assessWorkload("deployment", expr, [pod("a")], [])
+  expect(unknown.level).toBe("medium")
+  expect(text(unknown)).toContain("expressions")
+})

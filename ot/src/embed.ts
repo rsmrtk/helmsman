@@ -25,22 +25,45 @@ const PATTERNS: [RegExp, string][] = [
   [/\b(?:ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{20,}\b/g, "[github token]"],
   [/\bsk-[A-Za-z0-9_-]{20,}\b/g, "[api key]"],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[jwt]"],
+  [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)[^\s@/]+@/gi, "$1[redacted]@"],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [redacted]"],
   [/((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|authorization)["']?\s*[:=]\s*)(["']?)[^\s"',;]{4,}\2/gi, "$1[redacted]"],
   [/\b[A-Za-z0-9+/]{40,}={0,2}\b/g, "[blob]"], // long base64: secrets in a Secret's data, certificates
   [/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip]"],
 ]
 
+
+// A long run of base64 characters is only worth hiding if it looks like a secret. Hashes (hex), URL paths and long words
+// matched the old rule and were wiped out of web pages the agent had fetched, which damaged the page more than it protected.
+// Hex digests, all-lower-case words and paths, and path-like strings of low entropy are let through; anything else that long
+// is hidden, because letting a real secret pass is the worse mistake.
+function looksLikeSecretBlob(candidate: string): boolean {
+  if (/^[0-9a-fA-F]+$/.test(candidate)) return false
+  if (!/\d/.test(candidate) && !/[A-Z]/.test(candidate)) return false // all lower case: a word or a path
+  if ((candidate.match(/\//g)?.length ?? 0) >= 3) {
+    const counts = new Map<string, number>()
+    for (const c of candidate) counts.set(c, (counts.get(c) ?? 0) + 1)
+    const entropy = -[...counts.values()].reduce((sum, n) => sum + (n / candidate.length) * Math.log2(n / candidate.length), 0)
+    if (entropy < 4.3) return false // path-like and not random
+  }
+  return true
+}
+
+function apply(text: string, re: RegExp, to: string): string {
+  if (to !== "[blob]") return text.replace(re, to)
+  return text.replace(re, (match) => (looksLikeSecretBlob(match.replace(/=+$/, "")) ? to : match))
+}
+
 /** For text that goes to the MODEL (tool output): secrets only. IPs and names stay, because diagnosis needs them. */
 export function redactSecrets(text: string): string {
   let out = text
-  for (const [re, to] of PATTERNS) if (to !== "[ip]") out = out.replace(re, to)
+  for (const [re, to] of PATTERNS) if (to !== "[ip]") out = apply(out, re, to)
   return out
 }
 
 export function redact(text: string): string {
   let out = text
-  for (const [re, to] of PATTERNS) out = out.replace(re, to)
+  for (const [re, to] of PATTERNS) out = apply(out, re, to)
   return out
 }
 

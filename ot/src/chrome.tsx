@@ -1,10 +1,10 @@
 import { createSignal, type JSX } from "solid-js"
 import { theme } from "./theme"
 import type { ColorInput } from "@opentui/core"
-import { K9S } from "./model"
+import { PAL } from "./model"
 import { click } from "./mouse"
 
-// The drawing half of the k9s-style browsers : the header with
+// The drawing half of the hm browsers : the header with
 // its hotkey menu and logo, the frame, the prompt, the crumbs and the flash
 // line. Pure functions of their arguments — each browser keeps its own state
 // and calls these from inside its JSX so they stay reactive.
@@ -30,7 +30,7 @@ export function pad(text: string, width: number, right = false): string {
 // theme's success to warning to error as the cluster fills up. Commands are not listed here: Enter opens a row's
 // actions, `?` lists every key.
 const pct = (value: string | undefined) => (value && /^\d+%$/.test(value) ? parseInt(value) : undefined)
-const level = (n: number | undefined) => (n === undefined ? K9S.slate : n >= 85 ? K9S.orangeRed : n >= 60 ? K9S.darkOrange : K9S.navajo)
+const level = (n: number | undefined) => (n === undefined ? PAL.slate : n >= 85 ? PAL.orangeRed : n >= 60 ? PAL.darkOrange : PAL.navajo)
 
 function bar(value: string | undefined, width = 14): JSX.Element {
   const n = pct(value)
@@ -38,8 +38,8 @@ function bar(value: string | undefined, width = 14): JSX.Element {
   return (
     <>
       <span style={{ fg: level(n) }}>{"█".repeat(filled)}</span>
-      <span style={{ fg: K9S.slate }}>{"░".repeat(width - filled)}</span>
-      <span style={{ fg: K9S.white, bold: true }}>{" " + (value ?? "-").padStart(4)}</span>
+      <span style={{ fg: PAL.slate }}>{"░".repeat(width - filled)}</span>
+      <span style={{ fg: PAL.white, bold: true }}>{" " + (value ?? "-").padStart(4)}</span>
     </>
   )
 }
@@ -77,7 +77,7 @@ export function headerLine(input: {
     return input.incident ? (
       <text wrapMode="none">
         <span>{" ".repeat(Math.max(0, Math.floor((input.width - input.incident.length - 2) / 2)))}</span>
-        <span style={{ fg: K9S.darkOrange, bold: true }}>{"● " + input.incident}</span>
+        <span style={{ fg: PAL.darkOrange, bold: true }}>{"● " + input.incident}</span>
       </text>
     ) : (
       <text wrapMode="none"> </text>
@@ -91,10 +91,10 @@ export function headerLine(input: {
     return (
       <text wrapMode="none">
         <span>{centred(plain)}</span>
-        <span style={{ fg: K9S.black, bg: K9S.orange, bold: true }}>{` ${chip} `}</span>
-        <span style={{ fg: K9S.white, bold: true }}>{"  " + input.context}</span>
-        <span style={{ fg: input.readOnly ? K9S.darkOrange : K9S.navajo }}>{"  " + mode}</span>
-        <span style={{ fg: K9S.slate }}>{"   " + k8s + "   v" + input.app}</span>
+        <span style={{ fg: PAL.black, bg: PAL.orange, bold: true }}>{` ${chip} `}</span>
+        <span style={{ fg: PAL.white, bold: true }}>{"  " + input.context}</span>
+        <span style={{ fg: input.readOnly ? PAL.darkOrange : PAL.navajo }}>{"  " + mode}</span>
+        <span style={{ fg: PAL.slate }}>{"   " + k8s + "   v" + input.app}</span>
       </text>
     )
   }
@@ -102,7 +102,7 @@ export function headerLine(input: {
     return (
       <text wrapMode="none">
         <span>{centred(input.subline)}</span>
-        <span style={{ fg: K9S.slate }}>{input.subline}</span>
+        <span style={{ fg: PAL.slate }}>{input.subline}</span>
       </text>
     )
   if (input.index === 2) {
@@ -110,9 +110,9 @@ export function headerLine(input: {
     return (
       <text wrapMode="none">
         <span>{centred(plain)}</span>
-        <span style={{ fg: K9S.slate }}>{"CPU  "}</span>
+        <span style={{ fg: PAL.slate }}>{"CPU  "}</span>
         {bar(input.cpu)}
-        <span style={{ fg: K9S.slate }}>{"     MEM  "}</span>
+        <span style={{ fg: PAL.slate }}>{"     MEM  "}</span>
         {bar(input.mem)}
       </text>
     )
@@ -124,9 +124,9 @@ export function headerLine(input: {
       <span>{centred(plain)}</span>
       {shown.map((name, key) => (
         <>
-          <span style={{ fg: K9S.fuchsia, bold: true }}>{String(key)}</span>
-          <span style={{ fg: K9S.white }}>{" " + name}</span>
-          <span style={{ fg: K9S.slate }}>{"   "}</span>
+          <span style={{ fg: PAL.fuchsia, bold: true }}>{String(key)}</span>
+          <span style={{ fg: PAL.white }}>{" " + name}</span>
+          <span style={{ fg: PAL.slate }}>{"   "}</span>
         </>
       ))}
     </text>
@@ -137,7 +137,7 @@ export function headerLine(input: {
 // panel colour, so the page reads as one surface rather than ASCII lines.
 export function topBorder(input: { width: number; color: ColorInput; title: JSX.Element; titleLength: number }): JSX.Element {
   return (
-    <text wrapMode="none" bg={K9S.panel}>
+    <text wrapMode="none" bg={PAL.panel}>
       <span>{"  "}</span>
       {input.title}
       <span>{" ".repeat(Math.max(0, input.width - 2 - input.titleLength))}</span>
@@ -146,12 +146,12 @@ export function topBorder(input: { width: number; color: ColorInput; title: JSX.
 }
 
 export function bottomBorder(input: { width: number; color: ColorInput }): JSX.Element {
-  return <text wrapMode="none" bg={K9S.panel}>{" ".repeat(input.width)}</text>
+  return <text wrapMode="none" bg={PAL.panel}>{" ".repeat(input.width)}</text>
 }
 
 export function sideLine(input: { color: ColorInput; children: JSX.Element; background?: ColorInput }): JSX.Element {
   return (
-    <text wrapMode="none" bg={K9S.panel}>
+    <text wrapMode="none" bg={PAL.panel}>
       <span> </span>
       <span style={{ bg: input.background }}>{input.children}</span>
       <span> </span>
@@ -163,12 +163,12 @@ export function sideLine(input: { color: ColorInput; children: JSX.Element; back
 export function frameTitle(input: { name: string; scope: string; count: number; filter?: string }): JSX.Element {
   return (
     <>
-      <span style={{ fg: K9S.sky, bold: true }}>{input.name.toUpperCase()}</span>
-      <span style={{ fg: K9S.slate }}>{"  "}</span>
-      <span style={{ fg: K9S.white }}>{input.scope}</span>
-      <span style={{ fg: K9S.slate }}>{"  "}</span>
-      <span style={{ fg: K9S.aqua, bold: true }}>{input.count}</span>
-      <span style={{ fg: K9S.sea }}>{input.filter ? `  /${input.filter}` : ""}</span>
+      <span style={{ fg: PAL.sky, bold: true }}>{input.name.toUpperCase()}</span>
+      <span style={{ fg: PAL.slate }}>{"  "}</span>
+      <span style={{ fg: PAL.white }}>{input.scope}</span>
+      <span style={{ fg: PAL.slate }}>{"  "}</span>
+      <span style={{ fg: PAL.aqua, bold: true }}>{input.count}</span>
+      <span style={{ fg: PAL.sea }}>{input.filter ? `  /${input.filter}` : ""}</span>
     </>
   )
 }
@@ -183,7 +183,7 @@ export function frameTitleLength(input: { name: string; scope: string; count: nu
 export function promptBox(input: { width: number; prompt: Prompt; hint: string }): JSX.Element {
   const margin = 2
   const width = Math.max(10, input.width - margin * 2)
-  const color = input.prompt.kind === ":" ? K9S.aqua : K9S.sea
+  const color = input.prompt.kind === ":" ? PAL.aqua : PAL.sea
   const chip = input.prompt.kind === ":" ? " command " : " filter "
   const right = input.prompt.kind === ":" ? "enter run   tab complete   esc cancel " : "enter keep   esc clear "
   const used = 1 + chip.length + 2 + input.prompt.value.length + input.hint.length
@@ -191,7 +191,7 @@ export function promptBox(input: { width: number; prompt: Prompt; hint: string }
   const edge = (glyph: string) => (
     <text wrapMode="none">
       <span>{" ".repeat(margin)}</span>
-      <span style={{ fg: K9S.raised, bg: K9S.bg }}>{glyph.repeat(width)}</span>
+      <span style={{ fg: PAL.raised, bg: PAL.bg }}>{glyph.repeat(width)}</span>
     </text>
   )
   return (
@@ -199,13 +199,13 @@ export function promptBox(input: { width: number; prompt: Prompt; hint: string }
       {edge("▄")}
       <text wrapMode="none">
         <span>{" ".repeat(margin)}</span>
-        <span style={{ bg: K9S.raised }}> </span>
-        <span style={{ fg: K9S.black, bg: color, bold: true }}>{chip}</span>
-        <span style={{ bg: K9S.raised }}>{"  "}</span>
-        <span style={{ fg: K9S.white, bg: K9S.raised, bold: true }}>{input.prompt.value}</span>
-        <span style={{ fg: K9S.slate, bg: K9S.raised }}>{input.hint}</span>
-        <span style={{ bg: K9S.raised }}>{" ".repeat(gap)}</span>
-        <span style={{ fg: K9S.slate, bg: K9S.raised }}>{right.slice(0, Math.max(0, width - used - 1))}</span>
+        <span style={{ bg: PAL.raised }}> </span>
+        <span style={{ fg: PAL.black, bg: color, bold: true }}>{chip}</span>
+        <span style={{ bg: PAL.raised }}>{"  "}</span>
+        <span style={{ fg: PAL.white, bg: PAL.raised, bold: true }}>{input.prompt.value}</span>
+        <span style={{ fg: PAL.slate, bg: PAL.raised }}>{input.hint}</span>
+        <span style={{ bg: PAL.raised }}>{" ".repeat(gap)}</span>
+        <span style={{ fg: PAL.slate, bg: PAL.raised }}>{right.slice(0, Math.max(0, width - used - 1))}</span>
       </text>
       {edge("▀")}
     </box>
@@ -220,8 +220,8 @@ export function crumbsLine(labels: string[], onPick?: (index: number) => void): 
         <span> </span>
         {labels.map((label, index) => (
           <>
-            <span style={{ fg: index === labels.length - 1 ? K9S.orange : K9S.slate, bold: index === labels.length - 1 }}>{label}</span>
-            <span style={{ fg: K9S.slate }}>{index === labels.length - 1 ? "" : "  ›  "}</span>
+            <span style={{ fg: index === labels.length - 1 ? PAL.orange : PAL.slate, bold: index === labels.length - 1 }}>{label}</span>
+            <span style={{ fg: PAL.slate }}>{index === labels.length - 1 ? "" : "  ›  "}</span>
           </>
         ))}
       </text>
@@ -233,10 +233,10 @@ export function crumbsLine(labels: string[], onPick?: (index: number) => void): 
         const last = index === labels.length - 1
         return (
           <>
-            <text wrapMode="none" flexShrink={0} fg={last ? K9S.orange : K9S.white} attributes={last ? 1 : 0} onMouseUp={last ? undefined : click(() => onPick(index))}>
+            <text wrapMode="none" flexShrink={0} fg={last ? PAL.orange : PAL.white} attributes={last ? 1 : 0} onMouseUp={last ? undefined : click(() => onPick(index))}>
               {label}
             </text>
-            <text wrapMode="none" flexShrink={0} fg={K9S.slate}>{last ? "" : "  ›  "}</text>
+            <text wrapMode="none" flexShrink={0} fg={PAL.slate}>{last ? "" : "  ›  "}</text>
           </>
         )
       })}
@@ -250,7 +250,7 @@ export function flashLine(input: { width: number; flash: Flash | undefined }): J
   return (
     <text wrapMode="none">
       <span>{" ".repeat(left)}</span>
-      <span style={{ fg: input.flash.error ? K9S.orangeRed : K9S.navajo, bold: input.flash.error }}>{input.flash.text}</span>
+      <span style={{ fg: input.flash.error ? PAL.orangeRed : PAL.navajo, bold: input.flash.error }}>{input.flash.text}</span>
     </text>
   )
 }
@@ -266,7 +266,7 @@ function TopButtons(props: { input: { width: number; canGoBack: boolean; onBack:
       onMouseOver={() => setHot(id)}
       onMouseOut={() => hot() === id && setHot("")}
       onMouseUp={click(() => enabled && run())}>
-      <text wrapMode="none" fg={hot() === id && enabled ? theme.selectedListItemText : enabled ? K9S.white : K9S.slate}>
+      <text wrapMode="none" fg={hot() === id && enabled ? theme.selectedListItemText : enabled ? PAL.white : PAL.slate}>
         {label}
       </text>
     </box>

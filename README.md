@@ -6,6 +6,8 @@
   <img src="docs/img/tour.svg" alt="helmsman tour: cluster picker, pods, YAML, diagnose, themes, jump palette, overview" width="100%">
 </p>
 
+**helmsman (`hm`) is the companion of [nami](https://github.com/rsmrtk): nami has no screens of its own for clusters, it draws the same pages with the same look and code.** What you see here is what nami shows.
+
 `helmsman` starts where you actually start: on a **cluster picker**. Pick a cluster, look at its nodes
 (or take them all), pick a namespace, land in the pods. `Esc` walks back one level at a time. Every status has its own colour, healthy pods
 fade into the background, and anything broken is loud.
@@ -70,7 +72,7 @@ You need a kubeconfig (anything `kubectl` can use) and `kubectl` on your `PATH`.
 > **helmsman 2.0** is a new program: the interface was rewritten on [OpenTUI](https://github.com/sst/opentui) (the
 > engine behind nami) and lives in [`ot/`](ot). It ships as one self-contained executable, `helmsman`, with `hm` as a
 > short alias. Homebrew and `make install` give you 2.x, which has everything 1.x had that is listed under *Using it*:
-> `init` (with the logo animations), `doctor`, x-ray, pulse, a sanitizer, bookmarks, k9s plugins and skins, your own
+> `init` (with the logo animations), `doctor`, x-ray, pulse, a sanitizer, bookmarks, plugins and skins, your own
 > aliases / hotkeys / views, `:overview`, `:diff`, `:gpu`, `:warnings`, `:drift`, `:argo`, `:isvc` and `:cloud`. The Go
 > helmsman 1.x (the rest of this repository) is still buildable with `make install-go` (installs `helmsman-go`).
 
@@ -230,8 +232,8 @@ from nami's own session database on purpose (that one belongs to the engine nami
 | `p` on a pod | port-forward in the background; a pop-up says when it is up, `:pf` lists and stops them |
 | `Shift-L` / `l` | previous / live logs (`kubectl logs -f`) |
 | `Ctrl-B`, `:bm` | save the current place, or open a saved one (`~/.config/hm/bookmarks.yaml`) |
-| `:theme`, `:skin <name>` | 32 themes and the 43 bundled k9s skins (`k9s:<name>`); skins in `~/.config/hm/skins` or k9s's own folder are listed too |
-| `:plugins` | k9s plugins, read from `plugins.yaml` / `plugins/*.yaml` in `~/.config/hm` and `~/.config/k9s`. `$NAMESPACE $NAME $CONTEXT $CLUSTER $RESOURCE_NAME $FILTER $KUBECONFIG $COL-<COLUMN>` are filled in; plugins appear in a pod's actions |
+| `:theme`, `:skin <name>` | 32 themes and 43 bundled skins (`k9s:<name>`, the community skin format); skins in `~/.config/hm/skins` are listed too |
+| `:plugins` | plugins, read from `plugins.yaml` / `plugins/*.yaml` in `~/.config/hm`. `$NAMESPACE $NAME $CONTEXT $CLUSTER $RESOURCE_NAME $FILTER $KUBECONFIG $COL-<COLUMN>` are filled in; plugins appear in a pod's actions |
 | `:overview` | every cluster in the kubeconfig: version, nodes, pods, problems (unreachable ones are named, not skipped) |
 | `:diff <ctx-a> <ctx-b> [ns]` | workloads, services, ingresses and config maps of two clusters side by side; secrets and config maps are compared by a hash, never shown |
 | `:gpu` | GPU capacity per node and the pods holding it |
@@ -240,7 +242,7 @@ from nami's own session database on purpose (that one belongs to the engine nami
 | `:argo` (`:app`), `:isvc` | Argo CD applications, KServe inference services |
 | `:rw` / `:ro`, `:audit`, `:policy` | switch the mode, read the record of every action (checked for tampering), see the rules in force |
 | `:cloud`, `:aws`, `:gcp`, `:azure` | accounts and services of the three clouds. AWS regions: keys `0`-`5`, and `6` opens the list of every region. `L` signs in, `i` on an EKS / GKE / AKS row imports it into the kubeconfig |
-| `~/.config/hm/aliases.yaml`, `hotkeys.yaml`, `views.yaml` | your own aliases, hotkeys and column views, in k9s's format (k9s's own folder is read too) |
+| `~/.config/hm/aliases.yaml`, `hotkeys.yaml`, `views.yaml` | your own aliases, hotkeys and column views, in the community YAML format |
 | `helmsman --context <name> -n <ns> -c <resource>` | start in that place instead of the cluster picker |
 | `:init` (`:init aws`, `:init dry`) | the same import from inside helmsman: a list of where to look, then a screen with the result. Also `helmsman init` in a terminal, and `Everything, as a dry run` in the list |
 | `helmsman init`, `helmsman init demo`, `helmsman doctor` | import your clusters (each cloud has its own animated logo while it works, `--no-animation` turns it off), play the animations, check what helmsman needs |

@@ -10,7 +10,7 @@ import { explain, kubectl, streamLogs } from "./kube"
 import { buildXray, flatten, initialCollapsed, rollup, XRAY_KINDS, type XLine, type XNode } from "./xray"
 import { pulseLines, summarize, type Pulse, type Tone } from "./pulse"
 import { popeyeReport } from "./popeye"
-import { CloudK9s } from "./cloud"
+import { CloudHm } from "./cloud"
 import { initScreen, INIT_TARGETS } from "./cli/init"
 import { launch } from "./launch"
 import { ACTION_CLASS, audit, auditFile, effectiveMode, evaluate, loadPolicy, readAudit, verifyAudit, type Action, type Mode, type Outcome } from "./safety"
@@ -45,7 +45,7 @@ import { themeNames, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
 import {
   CLUSTER_SCOPED,
-  K9S,
+  PAL,
   NAMESPACED_KINDS,
   KINDS,
   defaultSort,
@@ -66,10 +66,8 @@ import {
   type Table,
 } from "./model"
 
-// A copy of k9s inside box's /k8s: the same header, the same frame, the same
-// command line, filter and hotkeys, drawn in k9s's own colours. Read-only on
-// purpose — box's kube feature never mutates the cluster, so k9s's delete,
-// kill, edit, shell, attach and port-forward are not offered (and not listed).
+// hm's cluster browser: header, frame, command line, filter and hotkeys. hm is an add-on to nami: nami draws the same
+// screens with the same look and the same code. Every change goes through the safety mode (read-only until `:rw`).
 
 type View =
   | { type: "resources"; ns?: string; selKey?: string }
@@ -513,7 +511,7 @@ export function App(props: { start?: string } = {}) {
     }),
   )
 
-  // k9s redraws every couple of seconds; logs follow the same beat.
+  // The view redraws every couple of seconds; logs follow the same beat.
   // The resource list costs fourteen kubectl calls, so it only reloads on
   // entry, on a namespace change or on ctrl-r.
   let beat = 0
@@ -604,7 +602,7 @@ export function App(props: { start?: string } = {}) {
       all = all.filter((line) => line.toLowerCase().includes(needle))
     }
     if (!wrap()) return all
-    // Soft wrap, as k9s's `w`: long log lines continue on the next row.
+    // Soft wrap, as `w`: long log lines continue on the next row.
     const width = Math.max(10, inner() - 2)
     return all.flatMap((line) => {
       if (line.length <= width) return [line]
@@ -730,7 +728,10 @@ export function App(props: { start?: string } = {}) {
         notify(v.verdict === "deny" ? `Refused by policy: ${v.reason}` : v.reason, "error")
         return resolve()
       }
+      let started = false // a double press on "Yes" must not run a delete twice
       const execute = async () => {
+        if (started) return
+        started = true
         if (!record(q, "approved", v.reason) && policy.auditRequired && mutating) {
           notify(`The audit trail cannot be written (${auditFile(policy)}): the change was not made.`, "error")
           return resolve()
@@ -738,7 +739,8 @@ export function App(props: { start?: string } = {}) {
         const t0 = Date.now()
         try {
           const done = (await run()) ?? { ok: true }
-          record(q, done.ok ? "ok" : "error", done.error, Date.now() - t0)
+          // the change has happened by now: if its result cannot be written down, say so instead of leaving a line that ends at "approved"
+          if (!record(q, done.ok ? "ok" : "error", done.error, Date.now() - t0) && policy.auditRequired && mutating) notify(`The change ran, but its result could not be written to the audit trail (${auditFile(policy)}).`, "error")
         } catch (error) {
           record(q, "error", error instanceof Error ? error.message : String(error), Date.now() - t0)
           notify(error instanceof Error ? error.message : String(error), "error")
@@ -748,7 +750,7 @@ export function App(props: { start?: string } = {}) {
       const needsYes = mutating ? v.verdict !== "allow" : v.verdict === "confirm" || opts.confirm
       if (!needsYes) return void execute()
       void (async () => {
-        const a = typeof impact === "function" ? await impact().catch((): Assessment => ({ level: "medium", lines: [] })) : (impact ?? { level: "medium" as const, lines: [] })
+        const a = typeof impact === "function" ? await impact().catch((): Assessment => ({ level: "medium", lines: [`${MARK.warn}the impact check failed: decide with care`] })) : (impact ?? { level: "medium" as const, lines: [] })
         setConfirmReq({
           title: `${q.action} ${q.kind ? q.kind + " " : ""}${q.namespace ? q.namespace + "/" : ""}${q.name ?? ""}`.trim(),
           subtitle: q.detail ? `${ctxName()}  ·  ${q.detail}` : ctxName(),
@@ -1494,7 +1496,7 @@ export function App(props: { start?: string } = {}) {
     }
     const command = expandVars(p.command, vars, columns)
     const args = p.args.map((a) => expandVars(a, vars, columns))
-    // a plugin marked dangerous is a change (hidden in read-only, as in k9s); any plugin is recorded with its command line
+    // a plugin marked dangerous is a change (hidden in read-only); any plugin is recorded with its command line
     guard(
       { action: "plugin", kind, name: row.name, namespace: rowNs(row), detail: `${p.name}: ${command} ${args.join(" ")}`.slice(0, 300), mutating: p.dangerous },
       { level: p.dangerous ? "high" : "medium", lines: [`${MARK.warn}runs: ${command} ${args.join(" ")}`, ...(p.dangerous ? [`${MARK.error}the plugin says it is dangerous`] : [])] },
@@ -1521,7 +1523,7 @@ export function App(props: { start?: string } = {}) {
     )
   }
   const showPlugins = () => {
-    if (!plugins.length) return notify("No plugins found. Put k9s-style plugin files in ~/.config/hm/plugins.yaml (or ~/.config/k9s).", "info")
+    if (!plugins.length) return notify("No plugins found. Put plugin files in ~/.config/hm/plugins.yaml.", "info")
     openText("plugins", "plugins", async () =>
       [
         `${"SHORTCUT".padEnd(12)}${"NAME".padEnd(24)}${"SCOPES".padEnd(28)}DESCRIPTION`,
@@ -1705,7 +1707,7 @@ export function App(props: { start?: string } = {}) {
 
   // Escape goes through the keymap, not useKeyboard: the dialog's own escape
   // binding closes everything and would win otherwise. Esc steps back one
-  // level — first dropping a filter or the prompt, like k9s.
+  // level — first dropping a filter or the prompt.
   const onEscape = () => {
           if (cloudOpen() || confirmReq()) return
           if (picker()) return setPicker(undefined)
@@ -1755,7 +1757,7 @@ export function App(props: { start?: string } = {}) {
       if (!evt.ctrl && !evt.meta && seq && seq.length === 1 && seq >= " ") {
         const value = p.value + seq
         setPrompt({ kind: p.kind, value })
-        // Filter is live, like k9s: rows narrow as you type.
+        // Filter is live, live: rows narrow as you type.
         if (p.kind === "/") {
           const v = view()
           if (v.type === "table" || v.type === "containers" || v.type === "text" || v.type === "xray") patchView({ filter: value })
@@ -1826,7 +1828,7 @@ export function App(props: { start?: string } = {}) {
       if (sc.ctrl ? evt.ctrl && name === sc.key.toLowerCase() : !evt.ctrl && (seq === sc.key || (sc.key >= "0" && sc.key <= "9" && evt.shift && name === sc.key))) return runCommand(h.command)
     }
 
-    // Namespace hotkeys: 0 = all, 1..9 = favourites, as k9s.
+    // Namespace hotkeys: 0 = all, 1..9 = favourites.
     if (seq && /^[0-9]$/.test(seq) && v.type !== "text" && v.type !== "help") {
       const list = favorites()
       const chosen = list[Number(seq)]
@@ -1969,13 +1971,13 @@ export function App(props: { start?: string } = {}) {
     if (v.type === "text")
       return (
         <>
-          <span style={{ fg: K9S.aqua, bold: true }}>{v.title}</span>
-          <span style={{ fg: live() === "live" ? K9S.sky : K9S.aqua, bold: true }}>{liveTag()}</span>
-          <span style={{ fg: K9S.aqua }}>{v.filter ? ` </${v.filter}>` : ""}</span>
+          <span style={{ fg: PAL.aqua, bold: true }}>{v.title}</span>
+          <span style={{ fg: live() === "live" ? PAL.sky : PAL.aqua, bold: true }}>{liveTag()}</span>
+          <span style={{ fg: PAL.aqua }}>{v.filter ? ` </${v.filter}>` : ""}</span>
         </>
       )
-    if (v.type === "pulse") return <span style={{ fg: K9S.aqua, bold: true }}>PULSE</span>
-    return <span style={{ fg: K9S.aqua, bold: true }}>Help</span>
+    if (v.type === "pulse") return <span style={{ fg: PAL.aqua, bold: true }}>PULSE</span>
+    return <span style={{ fg: PAL.aqua, bold: true }}>Help</span>
   }
 
   const titleLength = () => {
@@ -1987,7 +1989,7 @@ export function App(props: { start?: string } = {}) {
     return 4
   }
 
-  const frameColor = () => (prompt() ? K9S.dodger : K9S.sky)
+  const frameColor = () => (prompt() ? PAL.dodger : PAL.sky)
 
   const topBorder = (): JSX.Element => chromeTopBorder({ width: CW(), color: frameColor(), title: frameTitle(), titleLength: titleLength() })
 
@@ -2061,7 +2063,7 @@ export function App(props: { start?: string } = {}) {
     const sortable = view().type === "table"
     const used = widths.reduce((a, b) => a + b, 0)
     return (
-      <box flexDirection="row" backgroundColor={K9S.panel} height={1} flexShrink={0}>
+      <box flexDirection="row" backgroundColor={PAL.panel} height={1} flexShrink={0}>
         <text wrapMode="none" flexShrink={0}>{"  "}</text>
         {t.columns.map((column, index) => {
           if (widths[index] === 0) return null
@@ -2071,9 +2073,9 @@ export function App(props: { start?: string } = {}) {
           const right = isRightAligned(column)
           return (
             <text wrapMode="none" flexShrink={0} width={widths[index]} onMouseUp={sortable ? click(() => !picker() && !cloudOpen() && toggleSort(column)) : undefined}>
-              <span style={{ fg: K9S.slate }}>{right ? " ".repeat(Math.max(0, widths[index]! - label.length - 1)) : ""}</span>
-              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true }}>{column}</span>
-              <span style={{ fg: K9S.aqua, bold: true }}>{arrow}</span>
+              <span style={{ fg: PAL.slate }}>{right ? " ".repeat(Math.max(0, widths[index]! - label.length - 1)) : ""}</span>
+              <span style={{ fg: active ? PAL.sky : PAL.slate, bold: true }}>{column}</span>
+              <span style={{ fg: PAL.aqua, bold: true }}>{arrow}</span>
               <span>{right ? " " : " ".repeat(Math.max(0, widths[index]! - label.length))}</span>
             </text>
           )
@@ -2090,13 +2092,13 @@ export function App(props: { start?: string } = {}) {
     const widths = layout()!
     const active = index === selected()
     // The cursor is a raised band with a bar in front, not a solid block: the row keeps its status colour.
-    const color = active ? K9S.black : rowColor(t, row)
-    const bg = active ? K9S.sky : K9S.panel
+    const color = active ? PAL.black : rowColor(t, row)
+    const bg = active ? PAL.sky : PAL.panel
     const used = widths.reduce((a, b) => a + b, 0)
     return (
       <text
         wrapMode="none"
-        bg={K9S.panel}
+        bg={PAL.panel}
         onMouseMove={() => !picker() && !cloudOpen() && selected() !== index && setSelected(index)}
         onMouseUp={click(() => {
           if (picker() || cloudOpen()) return
@@ -2108,7 +2110,7 @@ export function App(props: { start?: string } = {}) {
         <span style={{ fg: color, bg, bold: active }}>
           {" " + t.columns.map((column, c) => (widths[c] === 0 ? "" : isRightAligned(column) ? pad(row.cells[c] ?? "", widths[c]! - 1, true) + " " : pad(row.cells[c] ?? "", widths[c]!))).join("").slice(0, Math.max(0, inner() - 1)) + " ".repeat(Math.max(0, inner() - 1 - used))}
         </span>
-        <span style={{ bg: K9S.panel }}> </span>
+        <span style={{ bg: PAL.panel }}> </span>
       </text>
     )
   }
@@ -2135,11 +2137,11 @@ export function App(props: { start?: string } = {}) {
       )
     }
     const block = [
-      middle("✖  " + title, { fg: K9S.orangeRed, bold: true }),
-      middle("", { fg: K9S.white }),
-      middle(reason, { fg: K9S.white }),
-      middle("", { fg: K9S.white }),
-      middle(hint, { fg: K9S.slate }),
+      middle("✖  " + title, { fg: PAL.orangeRed, bold: true }),
+      middle("", { fg: PAL.white }),
+      middle(reason, { fg: PAL.white }),
+      middle("", { fg: PAL.white }),
+      middle(hint, { fg: PAL.slate }),
     ]
     const above = Math.max(0, Math.floor((bodyRows() + 1 - block.length) / 3))
     return [...padLines(above), ...block, ...padLines(Math.max(0, bodyRows() + 1 - block.length - above))]
@@ -2151,27 +2153,27 @@ export function App(props: { start?: string } = {}) {
     const active = index === selected()
     const count = Number(row.cells[2])
     // Empty kinds are grey, kinds that have objects are k9s blue.
-    const color = active ? K9S.black : count > 0 ? K9S.sky : K9S.slate
+    const color = active ? PAL.black : count > 0 ? PAL.sky : PAL.slate
     const text = " " + pad(row.cells[0]!, 28) + pad(row.cells[1]!, 10) + pad(String(count), 8, true)
-    return sideLine(<span style={{ fg: color, bg: active ? K9S.sky : undefined, bold: active }}>{pad(text, inner())}</span>)
+    return sideLine(<span style={{ fg: color, bg: active ? PAL.sky : undefined, bold: active }}>{pad(text, inner())}</span>)
   }
 
   const pickerHeader = (): JSX.Element =>
-    sideLine(<span style={{ fg: K9S.white }}>{pad(" " + pad("NAME", 28) + pad("ALIAS", 10) + pad("COUNT", 8, true), inner())}</span>)
+    sideLine(<span style={{ fg: PAL.white }}>{pad(" " + pad("NAME", 28) + pad("ALIAS", 10) + pad("COUNT", 8, true), inner())}</span>)
 
   const textLine = (line: string): JSX.Element => {
     const v = view()
     if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
-      const fg = tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "head" ? K9S.aqua : K9S.sky
+      const fg = tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "muted" ? PAL.slate : tone === "head" ? PAL.aqua : PAL.sky
       return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
     }
     if (v.type === "text" && v.name === "popeye") {
       const t = line.trimStart()
-      const fg = t.startsWith("✖") ? K9S.orangeRed : t.startsWith("!") ? K9S.darkOrange : t.startsWith("✓") ? K9S.navajo : t.startsWith("·") || /^POP-\d+/.test(t) ? K9S.slate : /^[A-Z][A-Z ]+(\s|$)/.test(line) && !line.startsWith(" ") ? K9S.aqua : line.startsWith("  ") && !line.startsWith("   ") ? K9S.white : K9S.sky
+      const fg = t.startsWith("✖") ? PAL.orangeRed : t.startsWith("!") ? PAL.darkOrange : t.startsWith("✓") ? PAL.navajo : t.startsWith("·") || /^POP-\d+/.test(t) ? PAL.slate : /^[A-Z][A-Z ]+(\s|$)/.test(line) && !line.startsWith(" ") ? PAL.aqua : line.startsWith("  ") && !line.startsWith("   ") ? PAL.white : PAL.sky
       return sideLine(<span style={{ fg, bold: !line.startsWith(" ") }}>{pad(" " + line, inner())}</span>)
     }
-    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: K9S.sky }}>{pad(" " + line, inner())}</span>)
+    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: PAL.sky }}>{pad(" " + line, inner())}</span>)
     // Clip across segments so a long line never pushes the frame's edge out.
     let room = inner() - 1
     const parts = yamlSegments(line).flatMap((segment) => {
@@ -2284,7 +2286,7 @@ export function App(props: { start?: string } = {}) {
     />
   )
   // `:` — every place hm can go, searchable. Free text still works: a name nothing matches (a CRD) or anything with
-  // arguments (`ctx prod-sim`, `theme ayu`) is run as typed, like k9s.
+  // arguments (`ctx prod-sim`, `theme ayu`) is run as typed.
   const commandItemsList = (): PickerItem<string>[] => {
     const cluster = ["contexts", "nodes", "namespaces"]
     const kinds = KINDS.map((k) => ({ title: k.title, footer: ":" + k.aliases[0], value: k.aliases[0]!, category: cluster.includes(k.kind) ? "Cluster" : "Resources" }))
@@ -2317,7 +2319,7 @@ export function App(props: { start?: string } = {}) {
       { title: "Cloud: Azure", footer: ":azure", value: "azure", category: "Cloud" },
     ]
     const app: PickerItem<string>[] = [
-      { title: "Themes and k9s skins", footer: ":theme", value: "theme", category: "App" },
+      { title: "Themes and skins", footer: ":theme", value: "theme", category: "App" },
       { title: "All keys", footer: "?", value: "help", category: "App" },
       { title: "Quit", footer: ":q", value: "q", category: "App" },
     ]
@@ -2442,7 +2444,7 @@ export function App(props: { start?: string } = {}) {
     const heads = ["RESOURCE", "GENERAL", "NAVIGATION"]
     const width = Math.floor((inner() - 2) / 3)
     const count = Math.max(...columns.map((column) => column.length))
-    const out: JSX.Element[] = [sideLine(<span style={{ fg: K9S.sky }}>{" " + heads.map((head) => pad(head, width)).join("") + " ".repeat(Math.max(0, inner() - 1 - width * 3))}</span>)]
+    const out: JSX.Element[] = [sideLine(<span style={{ fg: PAL.sky }}>{" " + heads.map((head) => pad(head, width)).join("") + " ".repeat(Math.max(0, inner() - 1 - width * 3))}</span>)]
     for (let line = 0; line < count; line++) {
       out.push(
         sideLine(
@@ -2453,8 +2455,8 @@ export function App(props: { start?: string } = {}) {
               const split = entry.indexOf(">") + 1
               return (
                 <>
-                  <span style={{ fg: K9S.dodger, bold: true }}>{entry.slice(0, split).padEnd(split)}</span>
-                  <span style={{ fg: K9S.white }}>{pad(entry.slice(split), width - split)}</span>
+                  <span style={{ fg: PAL.dodger, bold: true }}>{entry.slice(0, split).padEnd(split)}</span>
+                  <span style={{ fg: PAL.white }}>{pad(entry.slice(split), width - split)}</span>
                 </>
               )
             })}
@@ -2500,7 +2502,7 @@ export function App(props: { start?: string } = {}) {
     namespaces: "ns", deployments: "dp", replicasets: "rs", pods: "po", container: "co", configmaps: "cm", secrets: "sec",
     persistentvolumeclaims: "pvc", serviceaccounts: "sa", services: "svc", statefulsets: "sts", daemonsets: "ds", jobs: "job", cronjobs: "cj",
   }
-  const xrayColor = (n: XNode) => (n.ref ? K9S.aqua : { ok: K9S.sky, warn: K9S.darkOrange, toast: K9S.orangeRed, completed: K9S.slate, none: K9S.slate }[rollup(n)])
+  const xrayColor = (n: XNode) => (n.ref ? PAL.aqua : { ok: PAL.sky, warn: PAL.darkOrange, toast: PAL.orangeRed, completed: PAL.slate, none: PAL.slate }[rollup(n)])
 
   const xrayLine = (l: XLine, index: number): JSX.Element => {
     const active = index === selected()
@@ -2515,11 +2517,11 @@ export function App(props: { start?: string } = {}) {
     const tag = take((KIND_TAG[n.kind] ?? n.kind).padEnd(4) + " ")
     const name = take(n.name)
     const info = take(n.info ? "  " + n.info : "")
-    const bg = active ? K9S.sky : K9S.panel
+    const bg = active ? PAL.sky : PAL.panel
     return (
       <text
         wrapMode="none"
-        bg={K9S.panel}
+        bg={PAL.panel}
         onMouseMove={() => !picker() && !cloudOpen() && selected() !== index && setSelected(index)}
         onMouseUp={click(() => {
           if (picker() || cloudOpen()) return
@@ -2528,22 +2530,22 @@ export function App(props: { start?: string } = {}) {
         })}
       >
         <span> </span>
-        <span style={{ fg: active ? K9S.black : K9S.slate, bg }}>{guide}</span>
-        <span style={{ fg: active ? K9S.black : K9S.slate, bg }}>{tag}</span>
-        <span style={{ fg: active ? K9S.black : xrayColor(n), bg, bold: active }}>{name}</span>
-        <span style={{ fg: active ? K9S.black : K9S.slate, bg }}>{info}</span>
+        <span style={{ fg: active ? PAL.black : PAL.slate, bg }}>{guide}</span>
+        <span style={{ fg: active ? PAL.black : PAL.slate, bg }}>{tag}</span>
+        <span style={{ fg: active ? PAL.black : xrayColor(n), bg, bold: active }}>{name}</span>
+        <span style={{ fg: active ? PAL.black : PAL.slate, bg }}>{info}</span>
         <span style={{ bg }}>{" ".repeat(Math.max(0, room))}</span>
-        <span style={{ bg: K9S.panel }}> </span>
+        <span style={{ bg: PAL.panel }}> </span>
       </text>
     )
   }
   const xrayVisible = createMemo(() => xrayLines().slice(top(), top() + bodyRows()))
 
   const toneColor = (tone?: Tone) =>
-    tone === "ok" ? K9S.navajo : tone === "warn" ? K9S.darkOrange : tone === "error" ? K9S.orangeRed : tone === "muted" ? K9S.slate : tone === "accent" ? K9S.aqua : K9S.white
+    tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "muted" ? PAL.slate : tone === "accent" ? PAL.aqua : PAL.white
   const pulseBody = (): JSX.Element[] => {
     const p = pulseData()
-    if (!p) return [emptyLine(), sideLine(<span style={{ fg: K9S.slate }}>{pad("  Reading the cluster…", inner())}</span>)]
+    if (!p) return [emptyLine(), sideLine(<span style={{ fg: PAL.slate }}>{pad("  Reading the cluster…", inner())}</span>)]
     return pulseLines(p, history(), inner()).map((segs) => {
       let room = inner() - 1
       const shown = segs.map((seg) => {
@@ -2570,7 +2572,7 @@ export function App(props: { start?: string } = {}) {
       flexDirection="column"
       width={W()}
       height={dimensions().height}
-      backgroundColor={K9S.bg}
+      backgroundColor={PAL.bg}
       onMouseScroll={wheel}
     >
       {Array.from({ length: HEADER_ROWS }, (_, index) => headerLine(index))}
@@ -2627,7 +2629,7 @@ export function App(props: { start?: string } = {}) {
       <Show when={picker() === "todos"}>{untrack(todosPicker)}</Show>
       <Show when={cloudOpen()}>
         <box position="absolute" zIndex={4000} left={0} top={0} width={W()} height={dimensions().height}>
-          <CloudK9s initial={cloudOpen()} onClose={() => setCloudOpen(undefined)} />
+          <CloudHm initial={cloudOpen()} onClose={() => setCloudOpen(undefined)} />
         </box>
       </Show>
       <Show when={popup()}>
@@ -2637,16 +2639,16 @@ export function App(props: { start?: string } = {}) {
           top={1}
           right={2}
           maxWidth={Math.max(20, Math.min(64, W() - 4))}
-          backgroundColor={K9S.raised}
+          backgroundColor={PAL.raised}
           border={["left"]}
-          borderColor={popup()!.kind === "success" ? K9S.navajo : popup()!.kind === "error" ? K9S.orangeRed : K9S.aqua}
+          borderColor={popup()!.kind === "success" ? PAL.navajo : popup()!.kind === "error" ? PAL.orangeRed : PAL.aqua}
           paddingLeft={2}
           paddingRight={2}
           paddingTop={1}
           paddingBottom={1}
           onMouseUp={click(() => setPopup(undefined))}
         >
-          <text wrapMode="word" fg={K9S.white}>
+          <text wrapMode="word" fg={PAL.white}>
             {popup()!.text}
           </text>
         </box>

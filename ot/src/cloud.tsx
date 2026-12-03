@@ -16,7 +16,7 @@ import {
   topBorder as chromeTopBorder,
   type Flash,
 } from "./chrome"
-import { K9S, defaultSort, filterRows, isRightAligned, sortRows, toTable, type Row, type Sort, type Table } from "./model"
+import { PAL, defaultSort, filterRows, isRightAligned, sortRows, toTable, type Row, type Sort, type Table } from "./model"
 import { Picker, type PickerItem } from "./picker"
 import { themeNames, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, runInteractive, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
@@ -31,7 +31,7 @@ import { PROVIDERS, cliFor, importCommand, providerOf, runImport, type Provider 
 type Service = { key: string; label: string; noun: string; clusters?: boolean }
 type View = { type: "services" } | { type: "table"; service: string; filter: string; sort?: Sort; selKey?: string }
 
-// Regions on the number keys, the way k9s keeps namespaces on 0-9. 0 is whatever the aws CLI is configured for.
+// Regions on the number keys, the the way namespaces are kept on 0-9. 0 is whatever the aws CLI is configured for.
 const REGIONS = ["default", "us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1"]
 
 // every commercial AWS region, for the list behind key 6 (the number keys hold only the first few favourites)
@@ -49,10 +49,10 @@ const IDLE = /(stopped|disabled)/i
 function rowColor(table: Table, row: Row): RGBA {
   const index = table.columns.findIndex((column) => ["STATE", "STATUS"].includes(column))
   const state = index >= 0 ? (row.cells[index] ?? "") : ""
-  if (PROBLEM.test(state)) return K9S.orangeRed
-  if (BUSY.test(state)) return K9S.darkOrange
-  if (IDLE.test(state)) return K9S.slate
-  return K9S.sky
+  if (PROBLEM.test(state)) return PAL.orangeRed
+  if (BUSY.test(state)) return PAL.darkOrange
+  if (IDLE.test(state)) return PAL.slate
+  return PAL.sky
 }
 
 const KEYS: PickerItem<string>[] = [
@@ -70,7 +70,7 @@ const KEYS: PickerItem<string>[] = [
   { title: "Back", footer: "q", value: "<q>", category: "Navigate" },
 ]
 
-export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
+export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
   useTheme()
   const dialog = useDialog()
   // inside helmsman the screen is an overlay: leaving it goes back to the page underneath
@@ -535,7 +535,7 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
   // ---------------------------------------------------------------- render
 
   const filterShown = (kept: string) => (prompt() ? prompt()!.value + "▏" : kept)
-  const sideLine = (children: JSX.Element, background?: string) => chromeSideLine({ color: K9S.sky, children, background })
+  const sideLine = (children: JSX.Element, background?: string) => chromeSideLine({ color: PAL.sky, children, background })
   const emptyLine = () => sideLine(<span>{" ".repeat(inner())}</span>)
   const padLines = (count: number) => Array.from({ length: Math.max(0, count) }, () => emptyLine())
 
@@ -594,7 +594,7 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
     if (!t || !widths) return <text> </text>
     const used = widths.reduce((a, b) => a + b, 0)
     return (
-      <box flexDirection="row" backgroundColor={K9S.panel} height={1} flexShrink={0}>
+      <box flexDirection="row" backgroundColor={PAL.panel} height={1} flexShrink={0}>
         <text wrapMode="none" flexShrink={0}>{"  "}</text>
         {t.columns.map((column, index) => {
           const active = column === s?.column
@@ -604,8 +604,8 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
           return (
             <text wrapMode="none" flexShrink={0} width={widths[index]} onMouseUp={click(() => !picker() && toggleSort(column))}>
               <span>{right ? " ".repeat(Math.max(0, widths[index]! - label.length - 1)) : ""}</span>
-              <span style={{ fg: active ? K9S.sky : K9S.slate, bold: true }}>{column}</span>
-              <span style={{ fg: K9S.aqua, bold: true }}>{arrow}</span>
+              <span style={{ fg: active ? PAL.sky : PAL.slate, bold: true }}>{column}</span>
+              <span style={{ fg: PAL.aqua, bold: true }}>{arrow}</span>
               <span>{right ? " " : " ".repeat(Math.max(0, widths[index]! - label.length))}</span>
             </text>
           )
@@ -621,7 +621,7 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
     return (
       <text
         wrapMode="none"
-        bg={K9S.panel}
+        bg={PAL.panel}
         onMouseMove={() => !picker() && selected() !== index && setSelected(index)}
         onMouseUp={click(() => {
           if (picker()) return
@@ -630,8 +630,8 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
         })}
       >
         <span> </span>
-        <span style={{ fg: active ? K9S.black : color, bg: active ? K9S.sky : K9S.panel, bold: active }}>{pad(text, inner())}</span>
-        <span style={{ bg: K9S.panel }}> </span>
+        <span style={{ fg: active ? PAL.black : color, bg: active ? PAL.sky : PAL.panel, bold: active }}>{pad(text, inner())}</span>
+        <span style={{ bg: PAL.panel }}> </span>
       </text>
     )
   }
@@ -645,15 +645,15 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
 
   // The service list is where "available vs. not" shows: a service with resources is blue, an empty or unreachable one grey.
   const serviceHeader = () => (
-    <text wrapMode="none" bg={K9S.panel}>
+    <text wrapMode="none" bg={PAL.panel}>
       <span> </span>
-      <span style={{ fg: K9S.slate, bold: true, bg: K9S.panel }}>{pad("  " + pad("NAME", 12) + pad("SERVICE", 24) + pad("LISTS", 26) + pad("COUNT", 8, true), inner())}</span>
+      <span style={{ fg: PAL.slate, bold: true, bg: PAL.panel }}>{pad("  " + pad("NAME", 12) + pad("SERVICE", 24) + pad("LISTS", 26) + pad("COUNT", 8, true), inner())}</span>
       <span> </span>
     </text>
   )
   const serviceLine = (row: Row, index: number): JSX.Element => {
     const count = Number(row.cells[3])
-    return band(index, count > 0 ? K9S.sky : K9S.slate, " " + pad(row.cells[0]!, 12) + pad(row.cells[1]!, 24) + pad(row.cells[2]!, 26) + pad(row.cells[3]!, 8, true))
+    return band(index, count > 0 ? PAL.sky : PAL.slate, " " + pad(row.cells[0]!, 12) + pad(row.cells[1]!, 24) + pad(row.cells[2]!, 26) + pad(row.cells[3]!, 8, true))
   }
 
   const errorPanel = (): JSX.Element[] => {
@@ -668,7 +668,7 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
         </>,
       )
     }
-    const block = [middle("✖  " + raw.split("\n")[0], { fg: K9S.orangeRed, bold: true }), middle("", { fg: K9S.white }), middle(hint, { fg: K9S.slate })]
+    const block = [middle("✖  " + raw.split("\n")[0], { fg: PAL.orangeRed, bold: true }), middle("", { fg: PAL.white }), middle(hint, { fg: PAL.slate })]
     const above = Math.max(0, Math.floor((bodyRows() + 1 - block.length) / 3))
     return [...padLines(above), ...block, ...padLines(Math.max(0, bodyRows() + 1 - block.length - above))]
   }
@@ -677,13 +677,13 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
     hintLines()
       ? [
           emptyLine(),
-          sideLine(<span style={{ fg: K9S.orangeRed, bold: true }}>{pad("  Not signed in to AWS — every service shows 0.", inner())}</span>),
+          sideLine(<span style={{ fg: PAL.orangeRed, bold: true }}>{pad("  Not signed in to AWS — every service shows 0.", inner())}</span>),
           emptyLine(),
-          sideLine(<span style={{ fg: K9S.white }}>{pad("  L  or  :login   sign in with your AWS console account (opens the browser)", inner())}</span>),
-          sideLine(<span style={{ fg: K9S.white }}>{pad("  :sso            sign in through IAM Identity Center (aws configure sso)", inner())}</span>),
-          sideLine(<span style={{ fg: K9S.white }}>{pad("  :keys           paste an access key + secret (aws configure)", inner())}</span>),
+          sideLine(<span style={{ fg: PAL.white }}>{pad("  L  or  :login   sign in with your AWS console account (opens the browser)", inner())}</span>),
+          sideLine(<span style={{ fg: PAL.white }}>{pad("  :sso            sign in through IAM Identity Center (aws configure sso)", inner())}</span>),
+          sideLine(<span style={{ fg: PAL.white }}>{pad("  :keys           paste an access key + secret (aws configure)", inner())}</span>),
           emptyLine(),
-          sideLine(<span style={{ fg: K9S.slate }}>{pad("  No AWS account yet? Create one at https://portal.aws.amazon.com/billing/signup, then press L.", inner())}</span>),
+          sideLine(<span style={{ fg: PAL.slate }}>{pad("  No AWS account yet? Create one at https://portal.aws.amazon.com/billing/signup, then press L.", inner())}</span>),
         ]
       : []
 
@@ -691,10 +691,10 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
   const parts = () => titleParts()
 
   return (
-    <box flexDirection="column" width={W()} height={dimensions().height} backgroundColor={K9S.bg} onMouseScroll={wheel}>
+    <box flexDirection="column" width={W()} height={dimensions().height} backgroundColor={PAL.bg} onMouseScroll={wheel}>
       {Array.from({ length: HEADER_ROWS }, (_, index) => headerLine(index))}
       <box flexDirection="column" paddingLeft={1} paddingRight={1}>
-        {chromeTopBorder({ width: CW(), color: K9S.sky, title: chromeFrameTitle(parts()), titleLength: frameTitleLength(parts()) })}
+        {chromeTopBorder({ width: CW(), color: PAL.sky, title: chromeFrameTitle(parts()), titleLength: frameTitleLength(parts()) })}
         <Switch>
           <Match when={view().type === "services"}>
             {serviceHeader()}
@@ -709,7 +709,7 @@ export function CloudK9s(props: { onClose?: () => void; initial?: Provider }) {
             {padLines(bodyRows() - visible().length)}
           </Match>
         </Switch>
-        {chromeBottomBorder({ width: CW(), color: K9S.sky })}
+        {chromeBottomBorder({ width: CW(), color: PAL.sky })}
       </box>
       {crumbsLine(store.stack.map((item) => (item.type === "table" ? item.service : item.type)), (level) => { if (!picker()) while (store.stack.length > level + 1 && store.stack.length > 1) back() })}
       {chromeFlashLine({ width: W(), flash: flash() })}

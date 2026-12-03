@@ -1,10 +1,10 @@
-// The data side of the k9s-style browser: command aliases, table parsing,
+// The data side of the hm browser: command aliases, table parsing,
 // sorting, filtering and the colour a row gets. No rendering here, so it can be
 // tested without a terminal.
 
-// k9s's layout, drawn in the active theme: every colour below is read from
+// The palette, drawn in the active theme: every colour below is read from
 // the theme at the moment it is drawn, so switching /themes recolours these
-// pages too. The names are k9s's; what each one means is spelled out here.
+// pages too. What each name means is spelled out here.
 import { RGBA } from "@opentui/core"
 import { tint, type Theme } from "./theme"
 
@@ -31,12 +31,12 @@ const MAP = {
   logoShadow: (t: Theme) => tint(t.accent, t.background, 0.45), // the darker strokes of the logo
 }
 
-export type K9sColor = keyof typeof MAP
+export type PalColor = keyof typeof MAP
 
 import { theme } from "./theme"
 
-export const K9S = new Proxy({} as Record<K9sColor, RGBA>, {
-  get: (_target, name: string) => MAP[name as K9sColor]?.(theme),
+export const PAL = new Proxy({} as Record<PalColor, RGBA>, {
+  get: (_target, name: string) => MAP[name as PalColor]?.(theme),
 })
 
 export type KindDef = {
@@ -48,7 +48,7 @@ export type KindDef = {
 }
 
 // The 14 namespaced kinds of naki's /k8s menu first, in the same order, then the
-// cluster-scoped ones k9s reaches by `:no`, `:ns`, `:pv` and friends.
+// cluster-scoped ones reached by `:no`, `:ns`, `:pv` and friends.
 export const KINDS: KindDef[] = [
   { kind: "pods", title: "Pods", aliases: ["po", "pod", "pods"] },
   { kind: "deployments", title: "Deployments", aliases: ["dp", "deploy", "deployment", "deployments"], hasPods: true },
@@ -80,7 +80,7 @@ export const KINDS: KindDef[] = [
 export const NAMESPACED_KINDS = KINDS.slice(0, 14)
 
 // Resource kinds that live outside any namespace: they ignore the namespace
-// hotkeys and k9s titles them `(all)`.
+// hotkeys and titled `(all)`.
 export const CLUSTER_SCOPED = new Set(["contexts", "namespaces", "nodes", "persistentvolumes", "storageclasses", "customresourcedefinitions"])
 
 export function resolveKind(token: string): KindDef {
@@ -119,7 +119,7 @@ export function toTable(input: { columns: readonly string[]; rows: readonly { ke
     rows: input.rows.map((row) => ({
       ns: hasNs ? row.cells[0] : undefined,
       name: hasNs ? (row.cells[1] ?? row.key) : row.key,
-      // k9s shows the count alone; kubectl appends "(3h42m ago)".
+      // the count alone is shown; kubectl appends "(3h42m ago)".
       cells: row.cells.map((cell, i) => (columns[i] === "RESTARTS" ? (cell.split(" ")[0] ?? cell) : cell)),
     })),
   }
@@ -161,7 +161,7 @@ export function sortRows(table: Table, sort: Sort): Row[] {
 }
 
 // `/text` keeps matching rows, `/!text` the rest. A pattern that isn't a valid
-// regex is matched literally — same forgiveness k9s shows while you type.
+// regex is matched literally — same forgiveness while you type.
 export function filterRows(rows: Row[], filter: string): Row[] {
   if (!filter) return rows
   const inverse = filter.startsWith("!")
@@ -181,21 +181,21 @@ export function filterRows(rows: Row[], filter: string): Row[] {
 const ERROR_STATUS = /(error|fail|backoff|crashloop|oomkilled|evicted|invalid|unknown|imageinspect|errimage)/i
 const PENDING_STATUS = /(pending|creating|init:|podinitializing|containercreating|waiting)/i
 
-// What colour a row is drawn in — k9s's stock skin: errors orange-red, pending
+// What colour a row is drawn in — the stock skin: errors orange-red, pending
 // dark orange, completed grey, terminating purple, everything else sky blue.
 export function rowColor(table: Table, row: Row): RGBA {
   const status = row.cells[table.columns.indexOf("STATUS")] ?? ""
   if (status) {
-    if (/terminating/i.test(status)) return K9S.purple
-    if (ERROR_STATUS.test(status)) return K9S.orangeRed
-    if (PENDING_STATUS.test(status)) return K9S.darkOrange
-    if (/(completed|succeeded)/i.test(status)) return K9S.slate
+    if (/terminating/i.test(status)) return PAL.purple
+    if (ERROR_STATUS.test(status)) return PAL.orangeRed
+    if (PENDING_STATUS.test(status)) return PAL.darkOrange
+    if (/(completed|succeeded)/i.test(status)) return PAL.slate
   }
   const ready = row.cells[table.columns.indexOf("READY")] ?? ""
   const fraction = /^(\d+)\/(\d+)$/.exec(ready)
   // Running but not every container ready yet.
-  if (fraction && fraction[1] !== fraction[2]) return K9S.darkOrange
-  return K9S.sky
+  if (fraction && fraction[1] !== fraction[2]) return PAL.darkOrange
+  return PAL.sky
 }
 
 // Numbers read better flush right, as in helmsman: the digits of a column line up.

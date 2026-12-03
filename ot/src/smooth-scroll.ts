@@ -62,7 +62,7 @@ export function smoothWheel(box: ScrollBoxRenderable) {
   }
 }
 
-// Same glide for the k9s-style pages (/clusters, /cloud), where the wheel moves a cursor instead of a scrollbox:
+// Same glide for the hm pages (/clusters, /cloud), where the wheel moves a cursor instead of a scrollbox:
 // the wheel adds to a pending line count and every frame spends a share of it, so a flick keeps coasting.
 export function smoothCursor(move: (delta: number) => void) {
   const accel = new MacOSScrollAccel()

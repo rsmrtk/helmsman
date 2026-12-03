@@ -111,3 +111,35 @@ test("a plugin marked dangerous is a change; one that is not is allowed in read-
   expect(evaluate(p, { action: "plugin", context: "c", mutating: true }, undefined).verdict).toBe("readonly")
   expect(evaluate(p, { action: "plugin", context: "c", mutating: false }, undefined).verdict).toBe("allow")
 })
+
+test("two processes writing the same trail keep one chain, and a secret typed in a command never reaches the file", async () => {
+  const file = auditFile()
+  const second = "./safety?second-process" // a second copy of the module = a second process with its own memory
+  const other = (await import(second)) as typeof import("./safety")
+  audit(file, { context: "c", action: "cordon", name: "n1", outcome: "ok" })
+  other.audit(file, { context: "c", action: "uncordon", name: "n1", outcome: "ok" })
+  audit(file, { context: "c", action: "exec", name: "p", outcome: "ok", detail: "psql postgres://app:hunter2hunter2@db/x password=hunter2hunter2" })
+  other.audit(file, { context: "c", action: "cordon", name: "n2", outcome: "ok" })
+  expect(verifyAudit(file)).toEqual({ ok: true, entries: 4 })
+  expect(readFileSync(file, "utf8")).not.toContain("hunter2")
+})
+
+test("four real processes writing at once leave one valid chain with every line", async () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "hm-audit-")), "audit.jsonl")
+  const helper = path.join(import.meta.dir, "audit-worker.test-helper.ts")
+  const runs = ["a", "b", "c", "d"].map((n) => Bun.spawn([process.execPath, helper, file, n, "40"], { stdout: "ignore", stderr: "pipe" }))
+  const codes = await Promise.all(runs.map((r) => r.exited))
+  expect(codes).toEqual([0, 0, 0, 0])
+  expect(verifyAudit(file)).toEqual({ ok: true, entries: 160 })
+}, 60000)
+
+test("a trail with its last lines cut off is noticed, and so is a swapped last line", () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "hm-audit-")), "audit.jsonl")
+  for (let i = 0; i < 5; i++) audit(file, { context: "c", action: "cordon", name: `n${i}`, outcome: "ok" })
+  expect(verifyAudit(file).ok).toBe(true)
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean)
+  writeFileSync(file, lines.slice(0, 3).join("\n") + "\n")
+  const cut = verifyAudit(file)
+  expect(cut.ok).toBe(false)
+  expect(cut.reason).toContain("cut off")
+})

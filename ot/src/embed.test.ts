@@ -161,3 +161,8 @@ test("removing an incident removes its vectors", async () => {
   s.db.query("DELETE FROM incident WHERE id = ?").run(a.id)
   expect(s.vectorStats().vectors).toBe(0)
 })
+
+test("a password inside a URL is removed, the rest of the address stays", () => {
+  expect(redact("psql postgres://app:hunter2hunter2@db.internal:5432/x")).toBe("psql postgres://app:[redacted]@db.internal:5432/x")
+  expect(redact("see https://example.com/docs and git@host:repo")).toBe("see https://example.com/docs and git@host:repo")
+})

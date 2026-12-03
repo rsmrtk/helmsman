@@ -1,7 +1,8 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs"
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir, hostname, userInfo } from "node:os"
 import path from "node:path"
+import { redactSecrets } from "./embed"
 
 // The safety layer: what may be done to a cluster from helmsman, who decides, and the record of it.
 //
@@ -164,31 +165,97 @@ export type AuditEntry = {
 export const SESSION = randomUUID()
 const hashOf = (prev: string, body: object) => createHash("sha256").update(prev).update(JSON.stringify(body)).digest("hex")
 const GENESIS = "0".repeat(64)
-let lastHash: string | undefined
 
+// The last hash is read from the FILE on every write, not remembered: helmsman and nami write the same trail, and a remembered
+// hash made the second process continue a chain that the first had already moved on, which `verifyAudit` then reported as tampering.
 function readLastHash(file: string): string {
+  const fromLine = (text: string) => JSON.parse(text.trimEnd().split("\n").at(-1)!).hash ?? GENESIS
   try {
-    const lines = readFileSync(file, "utf8").trimEnd().split("\n")
-    return JSON.parse(lines.at(-1)!).hash ?? GENESIS
+    const fd = openSync(file, "r")
+    try {
+      const size = fstatSync(fd).size
+      const length = Math.min(size, 65536)
+      const buffer = Buffer.alloc(length)
+      readSync(fd, buffer, 0, length, size - length)
+      return fromLine(buffer.toString("utf8"))
+    } finally {
+      closeSync(fd)
+    }
   } catch {
-    return GENESIS
+    try {
+      return fromLine(readFileSync(file, "utf8")) // a last line longer than the window
+    } catch {
+      return GENESIS
+    }
   }
 }
 
-// Writes one line. Throws when it cannot: the caller refuses the action.
-export function audit(file: string, entry: Omit<AuditEntry, "ts" | "session" | "user" | "host" | "prev" | "hash">): AuditEntry {
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-  const fresh = !existsSync(file)
-  if (lastHash === undefined || fresh || process.env.HM_AUDIT_REREAD) lastHash = readLastHash(file)
-  const body = { ts: new Date().toISOString(), session: SESSION, user: userInfo().username, host: hostname(), ...entry }
-  const full = { ...body, prev: lastHash, hash: hashOf(lastHash, body) } as AuditEntry
-  appendFileSync(file, JSON.stringify(full) + "\n", { mode: 0o600 })
-  if (fresh) chmodSync(file, 0o600)
-  lastHash = full.hash
-  return full
+// The chain proves nothing was changed or removed in the MIDDLE; cutting off the last lines leaves a valid chain. A small side
+// file remembers how many lines there should be and the last hash, so a shorter file is noticed. It is no defence against someone
+// who can edit both files: that needs the trail forwarded off the machine. It does catch an accident and a careless edit.
+const anchorFile = (file: string) => file + ".head"
+type Anchor = { entries: number; hash: string }
+function readAnchor(file: string): Anchor | undefined {
+  try {
+    return JSON.parse(readFileSync(anchorFile(file), "utf8")) as Anchor
+  } catch {
+    return undefined
+  }
+}
+function writeAnchor(file: string, hash: string, entries: number) {
+  try {
+    writeFileSync(anchorFile(file), JSON.stringify({ entries, hash }), { mode: 0o600 })
+  } catch {} // the trail line is already written; a missing anchor only weakens the tail check
+}
+const countLines = (file: string) => readFileSync(file, "utf8").split("\n").filter(Boolean).length
+
+// One writer at a time: a directory is created atomically, so it works as a lock between processes. A lock older than ten seconds
+// belongs to a process that died and is taken over.
+function withLock<T>(file: string, run: () => T): T {
+  const lock = file + ".lock"
+  const deadline = Date.now() + 3000
+  for (;;) {
+    try {
+      mkdirSync(lock, { mode: 0o700 })
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 10_000) {
+          rmSync(lock, { recursive: true, force: true })
+          continue
+        }
+      } catch {}
+      if (Date.now() > deadline) throw new Error("the audit trail is busy: another process holds its lock")
+      Bun.sleepSync(10)
+    }
+  }
+  try {
+    return run()
+  } finally {
+    rmSync(lock, { recursive: true, force: true })
+  }
 }
 
-export const resetAuditChain = () => (lastHash = undefined)
+// Writes one line. Throws when it cannot: the caller refuses the action. A command line can carry a password, so the detail is
+// scrubbed of secrets before it is written (the trail is meant to be forwarded and read by others).
+export function audit(file: string, entry: Omit<AuditEntry, "ts" | "session" | "user" | "host" | "prev" | "hash">): AuditEntry {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  return withLock(file, () => {
+    const fresh = !existsSync(file)
+    const prev = fresh ? GENESIS : readLastHash(file)
+    const clean = entry.detail === undefined ? entry : { ...entry, detail: redactSecrets(entry.detail) }
+    const body = { ts: new Date().toISOString(), session: SESSION, user: userInfo().username, host: hostname(), ...clean }
+    const full = { ...body, prev, hash: hashOf(prev, body) } as AuditEntry
+    appendFileSync(file, JSON.stringify(full) + "\n", { mode: 0o600 })
+    if (fresh) chmodSync(file, 0o600)
+    writeAnchor(file, full.hash, fresh ? 1 : (readAnchor(file)?.entries ?? countLines(file) - 1) + 1)
+    return full
+  })
+}
+
+/** Kept for callers that used to reset a remembered hash; there is none any more. */
+export const resetAuditChain = () => undefined
 
 // Reads the file back and checks every link: the first line that does not follow from the one before it is where it was altered.
 export function verifyAudit(file: string): { ok: boolean; entries: number; brokenAt?: number; reason?: string } {
@@ -211,6 +278,9 @@ export function verifyAudit(file: string): { ok: boolean; entries: number; broke
     if (hashOf(prev, body) !== hash) return { ok: false, entries: i, brokenAt: i + 1, reason: "the line does not match its hash: it was edited" }
     prev = hash
   }
+  const anchor = readAnchor(file)
+  if (anchor && anchor.entries > lines.length) return { ok: false, entries: lines.length, brokenAt: lines.length + 1, reason: `the trail has ${lines.length} lines but ${anchor.entries} were written: the end was cut off` }
+  if (anchor && anchor.entries === lines.length && anchor.hash !== prev) return { ok: false, entries: lines.length, brokenAt: lines.length, reason: "the last line is not the one that was written last" }
   return { ok: true, entries: lines.length }
 }
 

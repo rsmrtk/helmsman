@@ -8,7 +8,7 @@ import {
   type Provider,
 } from "./util"
 
-// `helmsman init`: make your clusters visible to helmsman, kubectl and k9s from any terminal by writing them into the
+// `helmsman init`: make your clusters visible to helmsman, kubectl and other tools from any terminal by writing them into the
 // kubeconfig. The current context is left as it was, and helmsman stores no credentials: it runs aws / gcloud / az.
 
 export const INIT_TARGETS = ["all", "local", "aws", "gcp", "azure"]
@@ -16,7 +16,7 @@ const EVERY = ["local", "aws", "gcp", "azure"]
 
 export const INIT_HELP = `usage: helmsman init [all | local | aws | gcp | azure]... [--region <r>] [--dry-run]
 
-Makes your clusters visible to helmsman, kubectl and k9s from any terminal, with no "export KUBECONFIG": it writes
+Makes your clusters visible to helmsman, kubectl and other tools from any terminal, with no "export KUBECONFIG": it writes
 them into your kubeconfig. Your current context is left as it was, and helmsman stores no credentials.
 
 Targets (any number, in any order):

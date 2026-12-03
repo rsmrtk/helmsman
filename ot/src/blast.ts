@@ -68,8 +68,15 @@ export function assessWorkload(kind: string, obj: any, pods: any[], services: an
   const lines: string[] = []
   const labels = obj.spec?.template?.metadata?.labels ?? obj.spec?.selector?.matchLabels ?? {}
   const mine = pods.filter((p) => selects(obj.spec?.selector?.matchLabels, p.metadata.labels))
+  const expressionsOnly = Object.keys(obj.spec?.selector?.matchLabels ?? {}).length === 0 && (obj.spec?.selector?.matchExpressions ?? []).length > 0
+  if (expressionsOnly) return { level: "medium", lines: [MARK.warn + `${kind} ${obj.metadata.name} selects its pods with expressions, which this check cannot count: assume all of them go`] }
+  const parent = owner(obj)
   let level: Level = mine.length > 1 ? "high" : "medium"
-  lines.push(MARK.error + `all ${mine.length} pod(s) of ${kind} ${obj.metadata.name} will be removed, and nothing recreates them`)
+  // a ReplicaSet that a Deployment owns is made again by that Deployment: "nothing recreates them" would be wrong
+  if (parent) {
+    level = "medium"
+    lines.push(MARK.warn + `all ${mine.length} pod(s) of ${kind} ${obj.metadata.name} will be removed; its ${parent.kind} ${parent.name} will create them again`)
+  } else lines.push(MARK.error + `all ${mine.length} pod(s) of ${kind} ${obj.metadata.name} will be removed, and nothing recreates them`)
   for (const svc of services.filter((s) => selects(s.spec?.selector, labels))) lines.push(MARK.warn + `service ${svc.metadata.name} loses all its endpoints`)
   const claims = new Set(mine.flatMap(pvcsOf))
   if (kind === "statefulset" && claims.size) lines.push(MARK.warn + `volume claims stay and keep the data: ${[...claims].join(", ")}`)
@@ -125,27 +132,35 @@ export function assessClaim(pvc: any, pv: any | undefined, pods: any[]): Assessm
 
 // ---- fetching what an object needs ---------------------------------------------------------------------------------
 
-const items = async (get: Get, args: string[]) => ((await get(args).catch(() => ({ items: [] }))).items ?? []) as any[]
+// A list that could not be read (forbidden, timeout) must not look like an empty cluster: "0 pods will be evicted" would pass a
+// drain as harmless. Every failure is remembered, and the result says what is missing and is never below "medium".
+const gaps = (get: Get) => {
+  const missing: string[] = []
+  const items = async (args: string[]) => ((await get(args).catch(() => (missing.push(args[1] ?? "objects"), { items: [] }))).items ?? []) as any[]
+  const withGaps = (a: Assessment): Assessment => (missing.length ? { level: worst(a.level, "medium"), lines: [MARK.warn + `could not read ${[...new Set(missing)].join(", ")}: what this touches may be understated`, ...a.lines] } : a)
+  return { items, withGaps }
+}
 
 export async function assess(kind: string, name: string, ns: string | undefined, get: Get): Promise<Assessment> {
   const scope = ns ? ["-n", ns] : ["-A"]
+  const { items: list, withGaps } = gaps(get)
   try {
     if (kind === "pods") {
-      const [pod, pods, services, pdbs] = await Promise.all([get(["get", "pod", name, ...scope, "-o", "json"]), items(get, ["get", "pods", ...scope, "-o", "json"]), items(get, ["get", "services", ...scope, "-o", "json"]), items(get, ["get", "pdb", ...scope, "-o", "json"])])
-      return assessPod(pod, pods, services, pdbs)
+      const [pod, pods, services, pdbs] = await Promise.all([get(["get", "pod", name, ...scope, "-o", "json"]), list(["get", "pods", ...scope, "-o", "json"]), list(["get", "services", ...scope, "-o", "json"]), list(["get", "pdb", ...scope, "-o", "json"])])
+      return withGaps(assessPod(pod, pods, services, pdbs))
     }
     if (kind === "nodes") {
-      const [node, nodes, pods, pdbs] = await Promise.all([get(["get", "node", name, "-o", "json"]), items(get, ["get", "nodes", "-o", "json"]), items(get, ["get", "pods", "-A", "-o", "json"]), items(get, ["get", "pdb", "-A", "-o", "json"])])
-      return assessDrain(node, nodes, pods, pdbs)
+      const [node, nodes, pods, pdbs] = await Promise.all([get(["get", "node", name, "-o", "json"]), list(["get", "nodes", "-o", "json"]), list(["get", "pods", "-A", "-o", "json"]), list(["get", "pdb", "-A", "-o", "json"])])
+      return withGaps(assessDrain(node, nodes, pods, pdbs))
     }
     if (["deployments", "statefulsets", "daemonsets", "replicasets"].includes(kind)) {
-      const [obj, pods, services] = await Promise.all([get(["get", kind, name, ...scope, "-o", "json"]), items(get, ["get", "pods", ...scope, "-o", "json"]), items(get, ["get", "services", ...scope, "-o", "json"])])
-      return assessWorkload(kind.replace(/s$/, ""), obj, pods, services)
+      const [obj, pods, services] = await Promise.all([get(["get", kind, name, ...scope, "-o", "json"]), list(["get", "pods", ...scope, "-o", "json"]), list(["get", "services", ...scope, "-o", "json"])])
+      return withGaps(assessWorkload(kind.replace(/s$/, ""), obj, pods, services))
     }
     if (kind === "persistentvolumeclaims") {
-      const [pvc, pods] = await Promise.all([get(["get", "pvc", name, ...scope, "-o", "json"]), items(get, ["get", "pods", ...scope, "-o", "json"])])
+      const [pvc, pods] = await Promise.all([get(["get", "pvc", name, ...scope, "-o", "json"]), list(["get", "pods", ...scope, "-o", "json"])])
       const pv = pvc.spec?.volumeName ? await get(["get", "pv", pvc.spec.volumeName, "-o", "json"]).catch(() => undefined) : undefined
-      return assessClaim(pvc, pv, pods)
+      return withGaps(assessClaim(pvc, pv, pods))
     }
   } catch (error) {
     return { level: "medium", lines: [MARK.warn + `could not work out what this touches (${error instanceof Error ? error.message.split("\n")[0] : String(error)}): decide with care`] }
