@@ -4,12 +4,23 @@ import { createStore } from "solid-js/store"
 import { TextAttributes } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { execFile } from "node:child_process"
+import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import path from "node:path"
 import { runInteractive } from "./shims"
 import { spawn } from "node:child_process"
 import { explain, kubectl, streamLogs } from "./kube"
 import { buildXray, flatten, initialCollapsed, rollup, XRAY_KINDS, type XLine, type XNode } from "./xray"
 import { pulseLines, summarize, type Pulse, type Tone } from "./pulse"
 import { popeyeReport } from "./popeye"
+import { drainTransitions, triageCounts, triageModel, type Target } from "./triage"
+import { secretLines } from "./secrets"
+import { offsetAt, position, thumb } from "./scrollbar"
+import { hintLine, hintsFor } from "./hints"
+import { dataLines, valueText } from "./secret-lines"
+import { DB_HELP, DB_SQL, dbReport, parseSections } from "./db"
+import { alignDescribe } from "./align"
+import { selectorCandidates, selectorPatch, selectorText, type Candidate } from "./fix"
 import { CloudHm } from "./cloud"
 import { initScreen, INIT_TARGETS } from "./cli/init"
 import { launch } from "./launch"
@@ -21,6 +32,8 @@ import { Confirm, type ConfirmProps } from "./confirm"
 import { openStore, type Incident, type Severity, type Status, type Store } from "./incidents"
 import { headerChip, incidentLines, incidentsLines, incidentId } from "./incident-view"
 import { click } from "./mouse"
+import { groupItems, nodeSummary, primaryOf, ref, relations, scoped, trace, type Items, type Rel } from "./graph"
+import { categoryTable, CATEGORIES, clusterWideTable, decorate, DECORATED, homeTable, nsHomeTable, SYNTHETIC, titleOfKind } from "./pages"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
 import { MARK, diffReport, diffWorkloads, driftReport, fetchOverview, fetchWorkloads, gpuReport, overviewReport, toneOf, warningsReport } from "./fleet"
@@ -34,6 +47,7 @@ import {
   frameTitle as chromeFrameTitle,
   frameTitleLength,
   headerLine as chromeHeaderLine,
+  ChipButton,
   pad,
   sideLine as chromeSideLine,
   topBorder as chromeTopBorder,
@@ -59,6 +73,7 @@ import {
   isRightAligned,
   resolveKind,
   rowColor,
+  problemSeverity,
   sortRows,
   suggest,
   toTable,
@@ -80,6 +95,10 @@ type View =
       node?: string // pods on one node
       prefix?: string // pods named after an owner
       owner?: string
+      only?: string[] // show just these objects (`ns/name`, or `name` for cluster-wide kinds): the children or relatives of the object you came from
+      via?: string // what the list belongs to, shown in the title
+      cat?: string // the namespace category of a category page
+      label?: string // the name shown in the title and the crumbs when it is not the kind
       filter: string
       sort?: Sort
       selKey?: string
@@ -111,13 +130,19 @@ export function App(props: { start?: string } = {}) {
 
   const [ns, setNsSignal] = createSignal(launch.namespace ?? "all")
   // Node picked on the way contexts → nodes → namespaces → pods (as in helmsman); narrows the pods step.
-  const [pickedNode, setPickedNode] = createSignal<string>()
   // kubeconfig context this screen talks to; undefined = kubectl's current one.
   const [cluster, setCluster] = createSignal<string | undefined>(launch.context)
   const [favorites, setFavorites] = createSignal<string[]>(["all", "default"])
   const [store, setStore] = createStore<{ stack: View[] }>({
     // `helmsman --context prod -n web -c pods` starts in that place; with none of them it starts on the cluster picker
-    stack: launch.context || launch.namespace || launch.command ? [{ type: "table", kind: resolveKind(launch.command ?? "pods").kind, filter: "" }] : [{ type: "table", kind: "contexts", filter: "" }],
+    // a cluster alone opens its home page, a namespace alone that namespace's page; a resource opens its list
+    stack: launch.command
+      ? [{ type: "table", kind: resolveKind(launch.command).kind, filter: "" }]
+      : launch.namespace
+        ? [{ type: "table", kind: "nshome", ns: launch.namespace, label: "namespace", filter: "" }]
+        : launch.context
+          ? [{ type: "table", kind: "home", label: "cluster", filter: "" }]
+          : [{ type: "table", kind: "contexts", filter: "" }],
   })
   // Whole-cluster CPU and MEM for the header, summed from the nodes table like helmsman's.
   const [load, setLoad] = createSignal<{ cpu: string; mem: string }>()
@@ -125,15 +150,23 @@ export function App(props: { start?: string } = {}) {
   const [table, setTable] = createSignal<Table>()
   // the last table seen for each screen: a page opens at once with what it showed before, and refreshes under it
   const tableCache = new Map<string, Table>()
-  const tableKey = (v: View) => (v.type === "table" ? JSON.stringify([cluster(), v.kind, v.ns ?? ns(), v.node, v.prefix]) : "")
+  const tableKey = (v: View) => (v.type === "table" ? JSON.stringify([cluster(), v.kind, v.ns ?? ns(), v.node, v.prefix, v.only?.join(","), v.cat]) : "")
   const [text, setText] = createSignal<string>()
   const [counts, setCounts] = createSignal<{ name: string; alias: string; count: number }[]>([])
   const [loadError, setLoadError] = createSignal<string>()
-  const [flash, setFlash] = createSignal<Flash | undefined>({ text: "Pick a cluster — Enter opens its pods" })
+  const [flash, setFlash] = createSignal<Flash | undefined>()
   const [prompt, setPrompt] = createSignal<{ kind: ":" | "/"; value: string }>()
   const [selected, setSelected] = createSignal(0)
   const [top, setTop] = createSignal(0)
   const [scroll, setScroll] = createSignal(0)
+  // The triage page has a cursor on the findings: which line names which object, and which one the cursor is on.
+  const [triageTargets, setTriageTargets] = createSignal<Record<number, Target>>({})
+  const [triageCursor, setTriageCursor] = createSignal("")
+  // The secret page: which secret it is, and the values the buttons have revealed (kept only while the page is open).
+  const [secretPage, setSecretPage] = createSignal<{ ns: string; name: string } | undefined>()
+  const [shown, setShown] = createSignal<Record<string, string>>({})
+  let secretData: Record<string, string> | undefined
+  const [hscroll, setHscroll] = createSignal(0) // columns a text page is scrolled to the right
   const [wrap, setWrap] = createSignal(false)
   // xray: the tree, which nodes are folded, and whether the next load is the first (it picks the initial folds)
   const [xrayRoots, setXrayRoots] = createSignal<XNode[]>([])
@@ -187,7 +220,9 @@ export function App(props: { start?: string } = {}) {
   // Shift-E opens the whole text.
   let lastError = ""
   // The pop-up pickers: `?` lists every command, `:themes` the colour themes.
-  const [picker, setPicker] = createSignal<"commands" | "sort" | "themes" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | "brain" | "lessons" | undefined>()
+  const [selectorFor, setSelectorFor] = createSignal<{ row: Row; candidates: Candidate[] } | undefined>()
+  const [scaleFor, setScaleFor] = createSignal<{ kind: string; row: Row } | undefined>()
+  const [picker, setPicker] = createSignal<"commands" | "sort" | "themes" | "scale" | "selector" | "relations" | "actions" | "command" | "ports" | "forwards" | "bookmarks" | "init" | "incident" | "todos" | "brain" | "lessons" | undefined>()
   // port-forward: the pod being forwarded and the ports it declares (every container, TCP only)
   const [forwardTo, setForwardTo] = createSignal<{ ns: string; pod: string; ports: PickerItem<string>[] }>()
   const say = (message: string, error = false) => {
@@ -224,6 +259,10 @@ export function App(props: { start?: string } = {}) {
     setSelected(0)
     setTop(0)
     setScroll(0)
+    setHscroll(0)
+    setSecretPage(undefined)
+    setShown({})
+    secretData = undefined
     setTable(tableCache.get(tableKey(view())))
     setText(undefined)
     setLoadError(undefined)
@@ -239,6 +278,10 @@ export function App(props: { start?: string } = {}) {
     setSelected(0)
     setTop(0)
     setScroll(0)
+    setHscroll(0)
+    setSecretPage(undefined)
+    setShown({})
+    secretData = undefined
     setTable(tableCache.get(tableKey(view())))
     setText(undefined)
     setLoadError(undefined)
@@ -348,6 +391,27 @@ export function App(props: { start?: string } = {}) {
         setLoadError(undefined)
         return
       }
+      if (v.type === "table" && SYNTHETIC.has(v.kind)) {
+        // the pages above the lists are built from the relation index, so their counts and warning signs agree with what the next page shows
+        if (v.kind === "home" && !indexCache) {
+          setTable(homeTable({}, undefined, -1)) // draw the page now; the counts arrive with the first read
+          setLoadError(undefined)
+        }
+        const all = await loadIndex()
+        if (key !== loadKey()) return
+        if (v.kind === "home") {
+          setTable(homeTable(all, triageCounts(all), (all.namespaces ?? []).length))
+        } else if (v.kind === "clusterwide") {
+          const counts = await loadWideCounts()
+          if (key !== loadKey()) return
+          setTable(clusterWideTable({ ...all, ...counts }, hasGateway()))
+        } else {
+          const here = scoped(all, v.ns)
+          setTable(v.kind === "nshome" ? nsHomeTable(here, hasGateway()) : categoryTable(here, v.cat ?? "", hasGateway()))
+        }
+        setLoadError(undefined)
+        return
+      }
       if (v.type === "table" && v.kind === "contexts") {
         const list = await sdk.client.experimental.kube.contexts()
         if (key !== loadKey()) return
@@ -370,15 +434,24 @@ export function App(props: { start?: string } = {}) {
       }
       if (v.type === "table") {
         const forNs = v.ns ?? ns()
-        const result = await sdk.client.experimental.kube.table({
-          kind: v.kind,
-          ...(v.node ? { node: v.node } : scopeFor(v.kind, forNs)),
-          ...withCluster(),
-        })
+        const [result, all] = await Promise.all([
+          sdk.client.experimental.kube.table({
+            kind: v.kind,
+            ...(v.node ? { node: v.node } : scopeFor(v.kind, forNs)),
+            ...withCluster(),
+          }),
+          DECORATED.has(v.kind) ? loadIndex().catch(() => undefined) : Promise.resolve(undefined),
+        ])
         if (key !== loadKey()) return
         if (!result.data) throw new Error(String((result.error as any)?.message ?? "kubectl failed"))
         let next = toTable(result.data)
         if (v.prefix) next = { ...next, rows: next.rows.filter((row) => row.name.startsWith(`${v.prefix}-`)) }
+        // children and relatives: exactly the objects the relation index named, not a guess from names
+        if (v.only) {
+          const keep = new Set(v.only)
+          next = { ...next, rows: next.rows.filter((row) => keep.has(CLUSTER_SCOPED.has(v.kind) ? row.name : `${row.ns ?? forNs}/${row.name}`)) }
+        }
+        if (all) next = decorate(v.kind, next, all, v.ns ?? (forNs === "all" ? undefined : forNs))
         // An `all` row first, so every namespace's pods are one Enter away.
         if (v.kind === "namespaces") next = { ...next, rows: [{ name: "all", cells: ["[all]", "", ""] }, ...next.rows] }
         const shown = applyColumns(next, viewFor(userViews, v.kind))
@@ -407,7 +480,7 @@ export function App(props: { start?: string } = {}) {
   // kubectl's mixed list, sorted into one list per kind
   const PLURAL: Record<string, string> = {
     Pod: "pods", Deployment: "deployments", StatefulSet: "statefulsets", DaemonSet: "daemonsets", ReplicaSet: "replicasets", Job: "jobs", CronJob: "cronjobs",
-    Service: "services", Node: "nodes", ConfigMap: "configmaps", Secret: "secrets", PersistentVolumeClaim: "persistentvolumeclaims", Namespace: "namespaces",
+    Service: "services", Node: "nodes", ConfigMap: "configmaps", Secret: "secrets", PersistentVolumeClaim: "persistentvolumeclaims", Namespace: "namespaces", Ingress: "ingresses", HorizontalPodAutoscaler: "horizontalpodautoscalers",
   }
   const groupByKind = (list: any[]) => {
     const out: Record<string, any[]> = {}
@@ -451,7 +524,7 @@ export function App(props: { start?: string } = {}) {
   const loadKey = createMemo(() => {
     const v = view()
     const parts: unknown[] = [store.stack.length, v.type, effNs(), cluster()]
-    if (v.type === "table") parts.push(v.kind, v.node, v.prefix)
+    if (v.type === "table") parts.push(v.kind, v.node, v.prefix, v.only?.join(","), v.cat)
     if (v.type === "containers") parts.push(v.pod)
     if (v.type === "xray") parts.push(v.kind)
     if (v.type === "text") parts.push(v.name, v.title)
@@ -538,8 +611,15 @@ export function App(props: { start?: string } = {}) {
     beat++
     const heavy = view().type === "xray" || view().type === "pulse"
     // text screens are read once: logs stream by themselves, and a report (or an import) must not run again every 3 s
-    if (view().type !== "resources" && view().type !== "text" && (!heavy || beat % 3 === 0)) void fetchTable(view(), loadKey())
+    const liveText = (() => {
+      const v = view()
+      return v.type === "text" && v.name === "triage"
+    })()
+    if (view().type !== "resources" && (view().type !== "text" || liveText) && (!heavy || beat % 3 === 0)) void fetchTable(view(), loadKey())
     refreshLoad()
+    // keep what is wrong current in the header and on the incident timeline, whatever page you are on: every ~6 s while an incident is
+    // open, every ~12 s otherwise
+    if (cluster() && beat % (active() ? 2 : 4) === 0) void refreshIndex(cluster() ?? "").catch(() => undefined)
     if (beat % 20 === 0) void warm()
   }, 3000)
   onCleanup(() => clearInterval(timer))
@@ -551,7 +631,9 @@ export function App(props: { start?: string } = {}) {
     const v = tableView()
     if (!t) return undefined
     const own = v ? viewFor(userViews, v.kind)?.sort : undefined
-    return v?.sort ?? (own && t.columns.includes(own.column) ? own : undefined) ?? defaultSort(t.columns)
+    // events: newest first, so the latest warning is at the top instead of somewhere in alphabetical order
+    const events = v?.kind === "events" && t.columns.includes("LAST SEEN") ? { column: "LAST SEEN", desc: false } : undefined
+    return v?.sort ?? (own && t.columns.includes(own.column) ? own : undefined) ?? events ?? defaultSort(t.columns)
   })
 
   // ctrl-z: only rows whose status is not healthy, as in helmsman.
@@ -562,7 +644,7 @@ export function App(props: { start?: string } = {}) {
     const t = table()
     const v = view()
     if (!t) return []
-    const sorted = v.type === "table" ? sortRows(t, sort()!) : t.rows
+    const sorted = v.type === "table" && !SYNTHETIC.has(v.kind) ? sortRows(t, sort()!) : t.rows
     const filtered = filterRows(sorted, v.type === "table" || v.type === "containers" ? v.filter : "")
     if (!problemsOnly() || v.type !== "table") return filtered
     const status = t.columns.indexOf("STATUS")
@@ -656,6 +738,15 @@ export function App(props: { start?: string } = {}) {
     return undefined
   }
 
+  // The row under the mouse becomes the selected one, and is remembered like a row chosen with the arrows: a refresh puts the cursor
+  // back on the remembered object, so a hover that was not remembered snapped back to the old row a few seconds later.
+  const hoverRow = (index: number) => {
+    if (picker() || cloudOpen() || selected() === index) return
+    setSelected(index)
+    const row = currentRow()
+    if (row) patchView({ selKey: `${row.ns ?? ""}/${row.name}` })
+  }
+
   // After a refresh the cursor stays on the same object, not the same index.
   createEffect(
     // selKey is a dependency too: the first visit to the contexts list sets it after the rows have arrived.
@@ -683,8 +774,139 @@ export function App(props: { start?: string } = {}) {
     openText("describe", `describe(${forNs ? forNs + "/" : ""}${row.name})`, () =>
       sdk.client.experimental.kube
         .describe({ kind, name: row.name, ...(forNs ? { namespace: forNs } : {}), ...withCluster() })
-        .then((r) => (r.data?.text ?? String((r.error as any)?.message ?? ""))),
+        .then((r) => alignDescribe(r.data?.text ?? String((r.error as any)?.message ?? ""))),
     )
+  }
+
+  // The describe page of a secret: the same lines as kubectl prints (sizes, never values), with a Show button beside each key.
+  const describeSecret = (row: Row) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Pick a secret in a namespace first.", true)
+    openText("secretd", `secret(${forNs}/${row.name})`, () =>
+      sdk.client.experimental.kube.describe({ kind: "secrets", name: row.name, namespace: forNs, ...withCluster() }).then((r) => alignDescribe(r.data?.text ?? String((r.error as any)?.message ?? ""))),
+    )
+    setSecretPage({ ns: forNs, name: row.name })
+  }
+
+  // One key's value, on a click: through the guard like `x` (the cluster decides if you may, the policy can refuse, the audit
+  // records the secret and the key, never the value). The secret is read once per page and kept only until the page closes.
+  const showKey = (key: string) => {
+    const page = secretPage()
+    if (!page) return
+    if (shown()[key] !== undefined) return setShown((s) => Object.fromEntries(Object.entries(s).filter(([k]) => k !== key)))
+    void guard({ action: "reveal", kind: "secrets", name: page.name, namespace: page.ns, detail: `value of key ${key} of ${page.name} shown on screen` }, undefined, async () => {
+      try {
+        if (!secretData) {
+          const raw = JSON.parse(await kubectl(["get", "secret", page.name, "-n", page.ns, "-o", "json"], cluster() || undefined))
+          secretData = Object.fromEntries(Object.entries<string>(raw.data ?? {}).map(([k, v]) => [k, Buffer.from(v, "base64").toString("utf8")]))
+        }
+        const value = secretData[key]
+        if (value === undefined) return { ok: false, error: "the key is gone" }
+        setShown((s) => ({ ...s, [key]: value }))
+        return { ok: true }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        say(message, true)
+        return { ok: false, error: message.slice(0, 200) }
+      }
+    })
+  }
+
+  // The values of one secret, when you ask: the cluster decides whether you may (a forbidden answer is shown as it is), the
+  // policy can refuse (action `reveal`), and the audit trail records the name of the secret, never a value.
+  const revealSecret = (row: Row) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Pick a secret in a namespace first.", true)
+    void guard({ action: "reveal", kind: "secrets", name: row.name, namespace: forNs, detail: `values of ${row.name} shown on screen` }, undefined, async () => {
+      try {
+        const raw = await kubectl(["get", "secret", row.name, "-n", forNs, "-o", "json"], cluster() || undefined)
+        const lines = secretLines(JSON.parse(raw))
+        openText("secret", `secret(${forNs}/${row.name})`, async () => lines.join("\n"))
+        return { ok: true }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        say(message, true)
+        return { ok: false, error: message.slice(0, 200) }
+      }
+    })
+  }
+
+  // ---- changes that fix a workload: every one goes through the guard (mode, policy, audit) ---------------------------
+
+  const scaleTo = (kind: string, row: Row, replicas: number) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Pick a workload in a namespace first.", true)
+    const args = ["scale", `${kind}/${row.name}`, `--replicas=${replicas}`, "-n", forNs]
+    const impact: Assessment =
+      replicas === 0
+        ? { level: "high", lines: [`${MARK.warn}nothing will serve ${row.name}: every caller of it fails until you scale it back`] }
+        : { level: "low", lines: [`${MARK.muted}${row.name} runs ${replicas} ${replicas === 1 ? "replica" : "replicas"} afterwards`] }
+    guard({ action: "scale", kind, name: row.name, namespace: forNs, detail: `kubectl ${args.join(" ")}` }, impact, async () => {
+      const done = await kubectlDone(args)
+      if (done.ok) say(`Scaled ${row.name} to ${replicas}`)
+      else say(done.error ?? "kubectl failed", true)
+      indexCache = undefined // the next read must see the change
+      void fetchTable(view(), loadKey())
+      return done
+    }, { yes: replicas === 0 ? "Yes, stop it" : "Yes, scale" })
+  }
+
+  // A service that selects no pod: offer the labels of the workloads that do have pods, then patch after the guard.
+  const fixSelector = async (row: Row) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Pick a service in a namespace first.", true)
+    try {
+      const [svc, pods, workloads] = await Promise.all([
+        kget(["get", "service", row.name, "-n", forNs, "-o", "json"]),
+        kget(["get", "pods", "-n", forNs, "-o", "json"]),
+        kget(["get", "deployments,statefulsets,daemonsets", "-n", forNs, "-o", "json"]),
+      ])
+      if (!svc.spec?.selector) return say(`${row.name} has no selector: nothing to fix here.`, true)
+      const candidates = selectorCandidates(svc, pods.items ?? [], workloads.items ?? [])
+      if (!candidates.length) return say(`No workload in ${forNs} has pods with other labels than ${selectorText(svc.spec.selector)}: the problem is not the selector.`, true)
+      setSelectorFor({ row, candidates })
+      setPicker("selector")
+    } catch (error) {
+      say(error instanceof Error ? error.message : String(error), true)
+    }
+  }
+
+  const applySelector = (row: Row, selector: Record<string, string>, pods: number, ready: number) => {
+    const forNs = rowNs(row)!
+    const args = ["patch", `service/${row.name}`, "-n", forNs, "--type=json", "-p", selectorPatch(selector)]
+    const impact: Assessment = {
+      level: ready === 0 ? "high" : "medium",
+      lines: [
+        `${MARK.warn}the selector becomes ${selectorText(selector)}: ${pods} pod(s) match, ${ready} ready`,
+        ...(ready === 0 ? [`${MARK.warn}none of them is ready, so the service stays without endpoints`] : [`${MARK.muted}endpoints, and the load balancer targets that follow them, return within seconds`]),
+      ],
+    }
+    guard({ action: "edit", kind: "services", name: row.name, namespace: forNs, detail: `kubectl patch service/${row.name} selector -> ${selectorText(selector)}` }, impact, async () => {
+      const done = await kubectlDone(args)
+      if (done.ok) say(`${row.name} selects ${selectorText(selector)}`)
+      else say(done.error ?? "kubectl failed", true)
+      indexCache = undefined // the next read must see the change
+      void fetchTable(view(), loadKey())
+      return done
+    }, { yes: "Yes, patch the selector" })
+  }
+
+  const rollout = (kind: string, row: Row, verb: "restart" | "undo") => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Pick a workload in a namespace first.", true)
+    const args = ["rollout", verb, `${kind}/${row.name}`, "-n", forNs]
+    const impact: Assessment =
+      verb === "restart"
+        ? { level: "medium", lines: [`${MARK.warn}pods are replaced one by one; with a single replica the service blinks`] }
+        : { level: "medium", lines: [`${MARK.warn}the previous revision comes back; the current one stays in the history`] }
+    guard({ action: verb === "restart" ? "restart" : "rollback", kind, name: row.name, namespace: forNs, detail: `kubectl ${args.join(" ")}` }, impact, async () => {
+      const done = await kubectlDone(args)
+      if (done.ok) say(verb === "restart" ? `Restarting ${row.name}` : `Rolled back ${row.name}`)
+      else say(done.error ?? "kubectl failed", true)
+      indexCache = undefined // the next read must see the change
+      void fetchTable(view(), loadKey())
+      return done
+    }, { yes: verb === "restart" ? "Yes, restart" : "Yes, roll back" })
   }
 
   const kubectlArgs = (args: string[]) => [...(cluster() ? [`--context=${cluster()}`] : []), ...args]
@@ -1026,42 +1248,218 @@ export function App(props: { start?: string } = {}) {
   const useCluster = (name: string) => {
     setCluster(name)
     setNsSignal("all")
-    setPickedNode(undefined)
     say(`Cluster ${name}`)
   }
+
+  // ---- the relation index and what Enter does -------------------------------------------------------------------------
+  // One read of the objects and what they say about each other (owners, selectors, backends). Every page above a list,
+  // every ⚠, and every jump to a child or a relative comes from it, so they cannot disagree.
+
+  // Read in parallel groups (kubectl fetches the kinds of one call one after another, so 21 kinds in one call took ~2.8 s;
+  // ten calls at once take ~1.1 s). The big cluster-wide kinds (CRDs, cluster roles: ~3 MB) are not part of it: only their
+  // counts are read, and only for the cluster-wide page.
+  const CORE_GROUPS = ["pods", "deployments,replicasets,statefulsets", "daemonsets,jobs,cronjobs", "services,endpointslices,ingresses", "networkpolicies,configmaps,secrets", "persistentvolumeclaims,serviceaccounts,roles", "rolebindings,horizontalpodautoscalers,poddisruptionbudgets", "resourcequotas,limitranges"]
+  const SMALL_WIDE = "nodes,namespaces,persistentvolumes,storageclasses,ingressclasses"
+  const HEAVY_WIDE = ["clusterroles", "clusterrolebindings", "priorityclasses", "runtimeclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations", "customresourcedefinitions"]
+  const GATEWAY_API = "gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io,grpcroutes.gateway.networking.k8s.io,referencegrants.gateway.networking.k8s.io,gatewayclasses.gateway.networking.k8s.io"
+  const [hasGateway, setHasGateway] = createSignal(false)
+  const gatewayKnown = new Map<string, boolean>() // per cluster: asked once, and not again when the cluster has none
+  const [badge, setBadge] = createSignal<ReturnType<typeof triageCounts> | undefined>()
+  const [triageMore, setTriageMore] = createSignal(false) // the things only worth knowing, listed on the problems page when you ask
+  let indexCache: { key: string; at: number; items: Items } | undefined
+  let indexBusy: { key: string; run: Promise<Items> } | undefined
+
+  // While an incident is being worked on, what hm sees appear and clear goes on its timeline with the time, next to what you did:
+  // that is what gives the time to detect and the time to recover without anyone writing them down.
+  const noteTransitions = () => {
+    const events = drainTransitions()
+    const inc = active()
+    if (!inc || !events.length) return
+    try {
+      for (const e of events) {
+        const f = e.finding
+        incidentStore()?.event(inc.id, {
+          kind: "note",
+          target: f.ref ? `${f.kind}/${f.ref}` : undefined,
+          text: e.type === "detected" ? `hm saw: ${f.who}   ${f.why}${e.returns ? `   (back, ${e.returns}x)` : ""}` : `hm saw it clear: ${f.who}   ${f.why}`,
+        } as any)
+      }
+    } catch {} // a timeline that cannot be written must never stop the page
+  }
+
+  const refreshIndex = (key: string): Promise<Items> => {
+    if (indexBusy && indexBusy.key === key) return indexBusy.run
+    const ctx = cluster() || undefined
+    const read = (kinds: string, extra: string[] = ["-A"]) => kubectl(["get", kinds, ...extra, "-o", "json"], ctx).then((t) => (JSON.parse(t).items ?? []) as any[])
+    const run = (async () => {
+      const [core, small, events, gateway, eventNames] = await Promise.all([
+        Promise.all(CORE_GROUPS.map((g) => read(g))),
+        read(SMALL_WIDE, []).catch(() => [] as any[]),
+        read("events", ["-A", "--field-selector", "type=Warning"]).catch(() => [] as any[]),
+        gatewayKnown.get(key) === false ? Promise.resolve(undefined) : read(GATEWAY_API).catch(() => undefined),
+        // only how many events each namespace has (its list shows them all); the warnings are read in full above
+        kubectl(["get", "events", "-A", "--no-headers", "-o", "custom-columns=NS:.metadata.namespace"], ctx).catch(() => ""),
+      ])
+      gatewayKnown.set(key, gateway !== undefined)
+      setHasGateway(gateway !== undefined)
+      const items = groupItems([...core.flat(), ...small, ...(gateway ?? []), ...events])
+      items.events_total = eventNames.split("\n").map((l) => l.trim()).filter(Boolean).map((ns) => ({ metadata: { namespace: ns } }))
+      indexCache = { key, at: Date.now(), items }
+      setBadge(triageCounts(items)) // what is wrong is in the header of every page
+      noteTransitions()
+      return items
+    })().finally(() => {
+      if (indexBusy?.run === run) indexBusy = undefined
+    })
+    indexBusy = { key, run }
+    return run
+  }
+
+  // The index is shown at once from what was read last, and read again in the background when that is a few seconds old, so a
+  // page never waits for kubectl twice. `fresh` waits for a new read: for the screens that must show the cluster as it is now.
+  const loadIndex = (fresh = false): Promise<Items> => {
+    const key = cluster() ?? ""
+    const c = indexCache
+    if (!fresh && c && c.key === key) {
+      if (Date.now() - c.at > 4000) void refreshIndex(key).catch(() => undefined)
+      return Promise.resolve(c.items)
+    }
+    return refreshIndex(key)
+  }
+
+  // only the counts of the big cluster-wide kinds, for the cluster-wide page
+  const loadWideCounts = async (): Promise<Items> => {
+    const ctx = cluster() || undefined
+    const out: Items = {}
+    await Promise.all(HEAVY_WIDE.map(async (kind) => {
+      const names = await kubectl(["get", kind, "-o", "name"], ctx).catch(() => "")
+      out[kind] = names.split("\n").filter(Boolean).map((n) => ({ kind: "", metadata: { name: n } }))
+    }))
+    return out
+  }
+
+  // warm it as soon as there is a cluster, so the first page is instant
+  if (cluster()) void loadIndex().catch(() => undefined)
+  createEffect(on(cluster, (c) => { if (c) void loadIndex().catch(() => undefined) }, { defer: true }))
+
+  const findObject = (it: Items, kind: string, row: Row) => (it[kind] ?? []).find((o) => o.metadata?.name === row.name && (CLUSTER_SCOPED.has(kind) || o.metadata?.namespace === rowNs(row)))
+
+  // The page of the objects a relation names. One namespace keeps that scope; several (a route in another namespace) widen it.
+  const openRel = (rel: Rel, via: string) => {
+    if (rel.kind === "containers") {
+      const [podNs, pod] = rel.refs[0]!.split("/")
+      return push({ type: "containers", ns: podNs!, pod: pod!, filter: "" })
+    }
+    const spaces = new Set(rel.refs.map((r) => (r.includes("/") ? r.split("/")[0]! : "")))
+    const scope = CLUSTER_SCOPED.has(rel.kind) ? undefined : spaces.size === 1 && !spaces.has("") ? [...spaces][0] : "all"
+    push({ type: "table", kind: rel.kind, ns: scope, only: rel.refs, via, filter: "" })
+  }
+
+  // Enter on an object: its first child (deployment to replica sets, service to endpoint slices, ingress to its services, pod to containers).
+  const drill = async (kind: string, row: Row) => {
+    try {
+      const it = await loadIndex()
+      const o = findObject(it, kind, row)
+      if (!o) return say(`${row.name} is not in the index yet: press ctrl-r and try again.`, true)
+      const first = primaryOf(relations(it, kind, o), kind)
+      if (!first) return say(`Nothing under ${row.name}: space shows what it relates to, d describes it.`)
+      openRel(first, row.name)
+    } catch (error) {
+      say(error instanceof Error ? error.message : String(error), true)
+    }
+  }
+
+  // A named relation of the selected object, for the keys that go straight there (J owner, p pods).
+  const goRelation = async (kind: string, row: Row, key: string) => {
+    try {
+      const it = await loadIndex()
+      const o = findObject(it, kind, row)
+      const rel = o ? relations(it, kind, o).find((r) => r.key === key) : undefined
+      if (!rel) return say(key === "owner" ? `${row.name} has no owner: nothing manages it.` : `${row.name} has no ${key}.`, true)
+      openRel(rel, row.name)
+    } catch (error) {
+      say(error instanceof Error ? error.message : String(error), true)
+    }
+  }
+
+  const [relFor, setRelFor] = createSignal<{ kind: string; row: Row; rels: Rel[] } | undefined>()
+  const showRelations = async (kind: string, row: Row) => {
+    try {
+      const it = await loadIndex()
+      const o = findObject(it, kind, row)
+      if (!o) return say(`${row.name} is not in the index yet: press ctrl-r and try again.`, true)
+      setRelFor({ kind, row, rels: relations(it, kind, o) })
+      setPicker("relations")
+    } catch (error) {
+      say(error instanceof Error ? error.message : String(error), true)
+    }
+  }
+
+  // The path traffic takes to a service, from the outside in, with the first broken step marked.
+  const traceScreen = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    openText("trace", `traffic(${forNs ? forNs + "/" : ""}${row.name})`, async () => {
+      const it = await loadIndex()
+      const o = findObject(it, kind, row)
+      if (!o) return "Not found in the cluster any more."
+      if (kind === "services") return trace(it, o).join("\n")
+      const names = relations(it, kind, o).find((r) => r.key === "services")?.refs ?? []
+      const svcs = names.map((n) => (it.services ?? []).find((x) => ref(x) === n)).filter(Boolean)
+      return svcs.length ? svcs.map((x) => trace(it, x).join("\n")).join("\n\n") : "No backend service found for it."
+    })
+  }
+
+  const nodeScreen = (row: Row) =>
+    openText("node", `node(${row.name})`, async () => {
+      const it = await loadIndex()
+      const o = (it.nodes ?? []).find((n) => n.metadata?.name === row.name)
+      return o ? nodeSummary(it, o).join("\n") : "Node not found."
+    })
 
   const enter = () => {
     const v = view()
     if (v.type === "xray") return xrayEnter()
     const row = currentRow()
     if (!row) return
+    // remember what was chosen on this page: the crumbs show it, so the path reads "namespaces (ticketrush) › namespace (network) › ..."
+    patchView({ selKey: `${row.ns ?? ""}/${row.name}` })
     if (v.type === "table" && v.kind === "contexts") {
       useCluster(row.name)
-      return push({ type: "table", kind: "nodes", filter: "" })
+      return push({ type: "table", kind: "home", label: "cluster", filter: "" })
     }
     if (v.type === "resources") return openKind(row.name)
     if (v.type === "containers") return logs(v.ns, v.pod, row.name, false)
     if (v.type !== "table") return
-    const def = resolveKind(v.kind)
-    if (v.kind === "namespaces") {
-      useNamespace(row.name)
-      const node = pickedNode()
-      setPickedNode(undefined)
-      return push(node ? { type: "table", kind: "pods", node, owner: node, filter: "" } : { type: "table", kind: "pods", filter: "" })
+    // The pages above the lists: cluster, namespace, category. The namespace comes before the node: a node is a separate branch.
+    switch (v.kind) {
+      case "home":
+        if (row.name === "problems") return triageScreen()
+        if (row.name === "namespaces") return push({ type: "table", kind: "namespaces", filter: "" })
+        if (row.name === "nodes") return push({ type: "table", kind: "nodes", filter: "" })
+        if (row.name === "database") return dbScreen()
+        return push({ type: "table", kind: "clusterwide", label: "cluster-wide", filter: "" })
+      case "namespaces":
+        useNamespace(row.name)
+        return push({ type: "table", kind: "nshome", ns: row.name, label: "namespace", filter: "" })
+      case "nshome":
+        return push({ type: "table", kind: "category", ns: v.ns, cat: row.name, label: CATEGORIES.find((c) => c.id === row.name)?.title.toLowerCase() ?? row.name, filter: "" })
+      case "category":
+        return push({ type: "table", kind: row.name, ns: v.ns, filter: "" })
+      case "clusterwide":
+        return push({ type: "table", kind: row.name, filter: "" })
+      case "nodes":
+        // a node shows its pods; they are not its children, only what runs on it
+        return push({ type: "table", kind: "pods", ...(row.name === "all" ? {} : { node: row.name, owner: row.name }), filter: "" })
+      case "pods": {
+        const podNs = rowNs(row)
+        return podNs ? push({ type: "containers", ns: podNs, pod: row.name, filter: "" }) : undefined
+      }
+      case "events":
+        return
+      case "secrets":
+        return describeSecret(row)
     }
-    if (v.kind === "nodes") {
-      // The `all` row is every node's pods, not a node called "all".
-      setPickedNode(row.name === "all" ? undefined : row.name)
-      return push({ type: "table", kind: "namespaces", filter: "" })
-    }
-    if (v.kind === "pods") {
-      if (!rowNs(row)) return
-      return setPicker("actions")
-    }
-    if (def.hasPods) return push({ type: "table", kind: "pods", ns: rowNs(row) ?? "all", prefix: row.name, owner: row.name, filter: "" })
-    if (v.kind === "events") return
-    if (v.kind === "secrets") return describe(v.kind, row)
-    return yaml(v.kind, row)
+    return void drill(v.kind, row)
   }
 
   // ---- sanitizer, bookmarks, plugins ------------------------------------------------------------------------------
@@ -1402,6 +1800,65 @@ export function App(props: { start?: string } = {}) {
       return driftReport(JSON.parse(raw)).join("\n")
     })
 
+  // The database, through the command you configure (~/.config/hm/db.yaml): hm holds no credentials of its own. Its answer is turned
+  // into connections, open transactions, who waits for whom, and which pod each client is. A database that is full refuses even the
+  // admin ("Too many connections"), so that answer is retried and, if it stays, shown as the finding it is.
+  const dbScreen = () =>
+    openText("db", "database", async () => {
+      const dir = process.env.HM_CONFIG_DIR ?? path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config"), "hm")
+      let command: string[] = []
+      try {
+        const doc = Bun.YAML.parse(readFileSync(path.join(dir, "db.yaml"), "utf8")) as { command?: unknown }
+        command = Array.isArray(doc?.command) ? doc.command.map(String) : []
+      } catch {}
+      if (!command.length) return DB_HELP.join("\n")
+      const run = () =>
+        new Promise<{ out: string; err: string }>((resolve) =>
+          execFile(command[0]!, command.slice(1), { env: { ...process.env, ARGS: `-B -e "${DB_SQL}"` }, timeout: 90_000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => resolve({ out: stdout, err: error ? (stderr || error.message) : stderr })),
+        )
+      let result = await run()
+      for (let i = 0; i < 3 && /Too many connections/.test(result.out + result.err); i++) result = await run()
+      const sections = parseSections(result.out)
+      if (!Object.keys(sections).length) {
+        const full = /Too many connections/.test(result.err + result.out)
+        return [`${MARK.head}DATABASE`, `${MARK.error}${full ? "the database refuses even this connection: Too many connections. It is full; the connections are held by something." : "the command returned no result"}`, `${MARK.muted}${result.err.trim().split("\n").slice(-3).join(" ").slice(0, 240)}`].join("\n")
+      }
+      return dbReport(sections, await loadIndex()).join("\n")
+    })
+
+  // Triage: what is failing for users right now, ranked, across the whole cluster. ctrl-r reads the cluster again.
+  const triageScreen = () => {
+    const who = cluster() ?? info()?.context ?? "current cluster"
+    openText("triage", `triage(${who})`, async () => {
+      const model = triageModel(await loadIndex(), who, new Date(), { showWatch: triageMore() })
+      setTriageTargets(model.targets)
+      return model.lines.join("\n")
+    })
+  }
+
+  // The events of one object: why it is the way it is. Warnings first would hide the order, so they stay in time order.
+  const objectEvents = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    openText("events", `events(${forNs ? forNs + "/" : ""}${row.name})`, async () => {
+      const out = await kubectl(["get", "events", ...(forNs ? ["-n", forNs] : ["-A"]), "--field-selector", `involvedObject.name=${row.name}`, "--sort-by=.lastTimestamp"], cluster() || undefined)
+      return out.trim() ? out : `No events for ${kind} ${row.name}. Events expire after about an hour: an empty list does not mean nothing happened.`
+    })
+  }
+
+  // The logs of every pod of a workload at once, each line prefixed with its pod: one command instead of one pod at a time.
+  const workloadLogs = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    if (!forNs) return say("Pick a workload in a namespace first.", true)
+    openText("logs", `logs(${kind}/${row.name}, all pods)`, async () => {
+      const obj = await kget(["get", kind, row.name, "-n", forNs, "-o", "json"])
+      const labels: Record<string, string> = obj.spec?.selector?.matchLabels ?? {}
+      const selector = Object.entries(labels).map(([k, v]) => `${k}=${v}`).join(",")
+      if (!selector) return "This workload has no label selector, so its pods cannot be found."
+      const out = await kubectl(["logs", "-l", selector, "-n", forNs, "--all-containers", "--prefix", "--tail=100", "--max-log-requests=10"], cluster() || undefined)
+      return out.trim() || "No log lines yet."
+    })
+  }
+
   const sanitizer = () => {
     const forNs = effNs()
     const who = cluster() ?? info()?.context ?? "current cluster"
@@ -1587,7 +2044,10 @@ export function App(props: { start?: string } = {}) {
       word = kindOfGvr(mapped, (resource) => KINDS.find((k) => k.kind === resource || k.aliases.includes(resource))?.kind)
       return openKind(word, rest[0])
     }
-    if (["q", "quit", "q!", "exit"].includes(word)) return dialog.clear()
+    // like vim: :q (and :q!, :wq) closes this page and goes back one step; it leaves hm only from the first page.
+    // :qa, :quit and :exit leave at once.
+    if (["q", "q!", "wq", "x"].includes(word)) return store.stack.length > 1 ? back() : dialog.clear()
+    if (["qa", "qa!", "quit", "exit"].includes(word)) return dialog.clear()
     if (["help", "?"].includes(word)) return setPicker("commands")
     if (["themes", "theme", "skin", "skins"].includes(word)) {
       if (rest[0] && setTheme(rest[0])) return say(`Theme ${rest[0]}`)
@@ -1639,6 +2099,8 @@ export function App(props: { start?: string } = {}) {
     }
     if (word === "pulse" || word === "pu") return push({ type: "pulse" })
     if (word === "popeye") return sanitizer()
+    if (word === "triage" || word === "tr") return triageScreen()
+    if (word === "db" || word === "database") return dbScreen()
     if (["bookmarks", "bookmark", "bm"].includes(word)) {
       if (!loadBookmarks().length) return notify("No bookmarks yet. Press ctrl-b on a screen to save it.", "info")
       return setPicker("bookmarks")
@@ -1697,7 +2159,16 @@ export function App(props: { start?: string } = {}) {
   }
   const wheelMove = smoothCursor(move)
   // a pop-up on top has the wheel: the list behind it must not scroll
-  const wheel = (e: Parameters<typeof wheelMove>[0]) => (picker() || cloudOpen() || confirmReq() ? undefined : wheelMove(e))
+  const wheel = (e: Parameters<typeof wheelMove>[0]) => {
+    if (picker() || cloudOpen() || confirmReq()) return undefined
+    const direction = (e as any)?.scroll?.direction
+    // sideways on a text page: a horizontal gesture, or the wheel with shift held
+    if (view().type === "text" && !wrap() && (direction === "left" || direction === "right" || ((e as any)?.modifiers?.shift && (direction === "up" || direction === "down")))) {
+      const toRight = direction === "right" || direction === "down"
+      return setHscroll((h) => Math.max(0, Math.min(maxH(), h + (toRight ? 6 : -6))))
+    }
+    return wheelMove(e)
+  }
 
   const jump = (target: "top" | "bottom") => {
     const v = view()
@@ -1725,6 +2196,8 @@ export function App(props: { start?: string } = {}) {
     if (evt.name === "escape") {
       evt.preventDefault()
       evt.stopPropagation()
+      // the first esc lets go of a selection; the next one goes back
+      if (renderer.hasSelection) return renderer.clearSelection()
       return onEscape()
     }
     const handled = () => {
@@ -1786,6 +2259,7 @@ export function App(props: { start?: string } = {}) {
     if (evt.ctrl && name === "r") return void fetchTable(v, loadKey())
     if (evt.ctrl && name === "b") return bookmarkHere()
     if (name === "q" && !evt.ctrl) return back()
+    if (seq === "!") return triageScreen() // the problems, from anywhere
 
     // plugin shortcuts come first: a plugin that binds a key means it
     if (row && (v.type === "table" || v.type === "containers" || v.type === "xray")) {
@@ -1840,13 +2314,40 @@ export function App(props: { start?: string } = {}) {
       return
     }
 
+    if (isTriage() && seq === "m") {
+      setTriageMore((more) => !more)
+      return void fetchTable(v, loadKey()) // read again at once, so the list appears or goes with the key
+    }
+    if (isTriage() && targetLines().length) {
+      if (name === "up" || seq === "k") return moveTriage(-1)
+      if (name === "down" || seq === "j") return moveTriage(1)
+      const picked = triageRow()
+      if (picked && name === "return") return openRel({ key: "x", label: picked.row.name, kind: picked.kind, refs: [triageTargets()[cursorLine()]!.ref] }, picked.row.name)
+      if (picked && seq === "e") return objectEvents(picked.kind, picked.row)
+      if (picked && seq === "d") return describe(picked.kind, picked.row)
+      if (picked && seq === "l") {
+        if (picked.kind === "pods") return void podLogs(picked.row, false)
+        if (["deployments", "statefulsets", "daemonsets"].includes(picked.kind)) return workloadLogs(picked.kind, picked.row)
+        return say("This kind has no logs: e shows its events, d describes it.", true)
+      }
+    }
     if (name === "up" || seq === "k") return move(-1)
     if (name === "down" || seq === "j") return move(1)
     if (name === "pageup") return move(-bodyRows())
     if (name === "pagedown" || (evt.ctrl && name === "f")) return move(bodyRows())
     if (evt.ctrl && name === "d" && v.type === "text") return move(Math.floor(bodyRows() / 2))
     if (evt.ctrl && name === "u" && v.type === "text") return move(-Math.floor(bodyRows() / 2))
+    if (v.type === "text" && !wrap()) {
+      // sideways: a long line is reached, not cut. Shift goes five times as far; 0 and $ are the start and the end of the longest line.
+      if (name === "left" || name === "right") {
+        const step = evt.shift ? 40 : 8
+        return setHscroll((h) => Math.max(0, Math.min(maxH(), h + (name === "left" ? -step : step))))
+      }
+      if (seq === "0" || seq === "^") return setHscroll(0)
+      if (seq === "$") return setHscroll(maxH())
+    }
     if (seq === "w" && v.type === "text") {
+      setHscroll(0)
       setWrap((value) => !value)
       return say(wrap() ? "Wrap on" : "Wrap off")
     }
@@ -1862,9 +2363,14 @@ export function App(props: { start?: string } = {}) {
       if (seq === "c" && row && !(v.type === "table" && v.kind === "nodes")) return copy(row.name, "Name")
       if (seq === "n" && row?.ns) return copy(row.ns, "Namespace")
     }
-    if (v.type === "table" && v.kind !== "contexts") {
+    if (v.type === "table" && v.kind !== "contexts" && !SYNTHETIC.has(v.kind)) {
+      if (seq === " " && row && row.name !== "all") return void showRelations(v.kind, row)
+      if (seq === "t" && row && ["services", "ingresses", "httproutes", "grpcroutes"].includes(v.kind)) return traceScreen(v.kind, row)
       if (seq === "d" && row) return describe(v.kind, row)
       if (seq === "y" && row) return yaml(v.kind, row)
+      if (seq === "x" && row && v.kind === "secrets") return revealSecret(row)
+      if (seq === "e" && row && row.name !== "all") return objectEvents(v.kind, row)
+      if (seq === "l" && row && ["deployments", "statefulsets", "daemonsets"].includes(v.kind)) return workloadLogs(v.kind, row)
       if (seq === "l" && row && v.kind === "pods") return void podLogs(row, false)
       if (seq === "L" && row && v.kind === "pods") return void podLogs(row, true)
       if (seq === "x" && row && v.kind === "pods") return diagnose(row)
@@ -1879,6 +2385,15 @@ export function App(props: { start?: string } = {}) {
         if (seq === "a") return podShell(row, "attach")
         if (seq === "p") return podShell(row, "forward")
       }
+      if ((v.kind === "deployments" || v.kind === "statefulsets") && row) {
+        if (seq === "s") return (setScaleFor({ kind: v.kind, row }), setPicker("scale"))
+        if (seq === "r") return rollout(v.kind, row, "restart")
+        if (seq === "u" && v.kind === "deployments") return rollout(v.kind, row, "undo")
+      }
+      if (v.kind === "daemonsets" && row && seq === "r") return rollout(v.kind, row, "restart")
+      if (v.kind === "services" && row && seq === "f") return void fixSelector(row)
+      if (seq === "J" && row && row.name !== "all") return void goRelation(v.kind, row, "owner")
+      if (v.kind === "deployments" && row && seq === "p") return void goRelation(v.kind, row, "pods")
       if (v.kind === "nodes" && row) {
         if (seq === "c") return node(row, "cordon")
         if (seq === "u") return node(row, "uncordon")
@@ -1895,7 +2410,11 @@ export function App(props: { start?: string } = {}) {
       if (seq === "l" && row) return logs(v.ns, v.pod, row.name, false)
       if (seq === "L" && row) return logs(v.ns, v.pod, row.name, true)
     }
-    if (v.type === "text" && seq === "c") return copy(lines().join("\n"), "Output")
+    if (v.type === "text" && seq === "c") {
+      // what is selected with the mouse, or the whole text when nothing is
+      const picked = renderer.hasSelection ? renderer.getSelection()?.getSelectedText() : ""
+      return picked ? copy(picked, "Selection") : copy(lines().join("\n"), "Output")
+    }
     if (v.type === "text" && seq === " ") return move(bodyRows())
   }
   useKeyboard(handleKey)
@@ -1912,14 +2431,20 @@ export function App(props: { start?: string } = {}) {
     if (v.type === "pulse") return [{ key: "esc", desc: "Back" }, { key: "?", desc: "more" }]
     if (v.type === "xray") return [{ key: "enter", desc: "Fold" }, { key: "*", desc: "All" }, { key: "d", desc: "Describe" }, { key: "l", desc: "Logs" }, { key: "?", desc: "more" }]
     if (v.type === "table" && v.kind === "contexts") return [{ key: "enter", desc: "Use" }, { key: "?", desc: "more" }]
+    if (v.type === "table" && SYNTHETIC.has(v.kind)) return [{ key: "enter", desc: "Open" }, { key: "esc", desc: "Back" }, { key: "?", desc: "more" }]
     const items: Hotkey[] = []
     if (v.type === "containers") items.push({ key: "l", desc: "Logs" })
     else {
-      if (v.kind !== "secrets") items.push({ key: "y", desc: "YAML" })
+      if (v.kind !== "secrets") items.push({ key: "y", desc: "Edit" })
       items.push({ key: "d", desc: "Describe" })
       if (v.kind === "pods") items.push({ key: "l", desc: "Logs" }, { key: "o", desc: "Node" }, { key: "s", desc: "Shell" }, { key: "p", desc: "Forward" })
+      if (v.kind === "deployments") items.push({ key: "p", desc: "Pods" }, { key: "l", desc: "Logs" }, { key: "e", desc: "Events" }, { key: "s", desc: "Scale" }, { key: "r", desc: "Restart" }, { key: "u", desc: "Undo" })
       if (v.kind === "nodes") items.push({ key: "p", desc: "Pods" })
+      if (v.kind !== "nodes" && v.kind !== "namespaces") items.push({ key: "space", desc: "Relations" }, { key: "J", desc: "Owner" })
+      if (["services", "ingresses", "httproutes", "grpcroutes"].includes(v.kind)) items.push({ key: "t", desc: "Traffic" })
+      if (v.kind === "secrets") items.push({ key: "x", desc: "Reveal" })
       if (v.kind === "namespaces") items.push({ key: "u", desc: "Use" })
+      if (v.kind === "services") items.push({ key: "f", desc: "Fix selector" }, { key: "e", desc: "Events" })
     }
     return [...items, { key: "?", desc: "more" }]
   })
@@ -1950,6 +2475,7 @@ export function App(props: { start?: string } = {}) {
       onBack: () => back(),
       onExit: () => dialog.clear(),
       onTheme: () => setPicker("themes"),
+      badge: badge(),
     })
   }
 
@@ -1961,12 +2487,17 @@ export function App(props: { start?: string } = {}) {
   const titleParts = () => {
     const v = view()
     if (v.type === "resources") return { name: "resources", scope: effNs(), count: pickerRows().length }
-    if (v.type === "table") return { name: v.kind.split(".")[0]!, scope: CLUSTER_SCOPED.has(v.kind) ? "all" : effNs(), count: rows().length, filter: filterShown(v.filter) }
+    if (v.type === "table") {
+      const scope = v.via ?? (v.kind === "home" ? ctxName() : v.kind === "clusterwide" ? "all" : v.kind === "nshome" || v.kind === "category" ? (v.ns ?? "all") : CLUSTER_SCOPED.has(v.kind) ? "all" : effNs())
+      return { name: v.label ?? v.kind.split(".")[0]!, scope, count: rows().length, filter: filterShown(v.filter) }
+    }
     if (v.type === "containers") return { name: "containers", scope: `${v.ns}/${v.pod}`, count: rows().length, filter: filterShown(v.filter) }
     if (v.type === "xray") return { name: `xray ${v.kind}`, scope: v.ns ?? effNs(), count: xrayLines().length, filter: filterShown(v.filter) }
     return undefined
   }
 
+  // "  120-150/980": which lines of the text are on screen, and how many there are
+  const textPosition = () => (view().type === "text" && lines().length > bodyRows() ? "  " + position(lines().length, bodyRows(), textStart()) : "")
   const liveTag = () => (live() === "live" ? " ● live" : live() === "ended" ? " ○ ended" : "")
 
   const frameTitle = (): JSX.Element => {
@@ -1977,6 +2508,7 @@ export function App(props: { start?: string } = {}) {
       return (
         <>
           <span style={{ fg: PAL.aqua, bold: true }}>{v.title}</span>
+          <span style={{ fg: PAL.slate }}>{textPosition()}</span>
           <span style={{ fg: live() === "live" ? PAL.sky : PAL.aqua, bold: true }}>{liveTag()}</span>
           <span style={{ fg: PAL.aqua }}>{v.filter ? ` </${v.filter}>` : ""}</span>
         </>
@@ -1989,7 +2521,7 @@ export function App(props: { start?: string } = {}) {
     const v = view()
     const parts = titleParts()
     if (parts) return frameTitleLength(parts)
-    if (v.type === "text") return v.title.length + liveTag().length + (v.filter ? v.filter.length + 4 : 0)
+    if (v.type === "text") return v.title.length + textPosition().length + liveTag().length + (v.filter ? v.filter.length + 4 : 0)
     if (v.type === "pulse") return 5
     return 4
   }
@@ -1998,7 +2530,15 @@ export function App(props: { start?: string } = {}) {
 
   const topBorder = (): JSX.Element => chromeTopBorder({ width: CW(), color: frameColor(), title: frameTitle(), titleLength: titleLength() })
 
-  const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: CW(), color: frameColor() })
+  const viewportCols = () => Math.max(10, inner() - 2)
+  const widest = createMemo(() => lines().reduce((m, l) => Math.max(m, l.length), 0))
+  const maxH = () => Math.max(0, widest() - viewportCols())
+  const hbar = () => {
+    if (view().type !== "text" || wrap()) return undefined
+    const t = thumb(widest(), viewportCols(), hscroll(), Math.max(0, CW() - 2))
+    return t ? { ...t, onPick: (cell: number) => setHscroll(offsetAt(widest(), viewportCols(), Math.max(0, CW() - 2), cell)) } : undefined
+  }
+  const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: CW(), color: frameColor(), bar: hbar() })
 
   // Column layout for the current table: widest cell per column, squeezed
   // from the widest down until the line fits inside the frame.
@@ -2072,7 +2612,7 @@ export function App(props: { start?: string } = {}) {
         <text wrapMode="none" flexShrink={0}>{"  "}</text>
         {t.columns.map((column, index) => {
           if (widths[index] === 0) return null
-          const active = column === s?.column
+          const active = column === s?.column && !(view().type === "table" && SYNTHETIC.has((view() as { kind: string }).kind))
           const arrow = active ? (s!.desc ? "↓" : "↑") : ""
           const label = column + arrow
           const right = isRightAligned(column)
@@ -2090,21 +2630,31 @@ export function App(props: { start?: string } = {}) {
     )
   }
 
-  const sideLine = (children: JSX.Element, background?: string): JSX.Element => chromeSideLine({ color: frameColor(), children, background })
+  // A press or drag in the right margin of a text page moves the vertical scrollbar; anywhere else it is left to text selection.
+  const pickRow = (e: any) => {
+    if (view().type !== "text" || e.x < W() - 3) return
+    e.preventDefault?.()
+    const visible = bodyRows()
+    setScroll(offsetAt(lines().length, visible, visible, e.y - (HEADER_ROWS + 1)))
+  }
+  const sideLine = (children: JSX.Element, background?: any, bar?: { thumb: boolean }): JSX.Element =>
+    chromeSideLine({ color: frameColor(), children, background, bar, onBar: bar ? pickRow : undefined })
 
   const rowLine = (row: Row, index: number): JSX.Element => {
     const t = table()!
     const widths = layout()!
     const active = index === selected()
     // The cursor is a raised band with a bar in front, not a solid block: the row keeps its status colour.
-    const color = active ? PAL.black : rowColor(t, row)
-    const bg = active ? PAL.sky : PAL.panel
+    const color = active ? PAL.black : rowColor(t, row, view().type === "table" ? (view() as { kind: string }).kind : undefined)
+    // the cursor on a row with a problem keeps the problem's colour, so it does not look like any other selection
+    const severity = problemSeverity(t, row)
+    const bg = active ? (severity === "error" ? PAL.orangeRed : severity === "warn" ? PAL.darkOrange : PAL.sky) : PAL.panel
     const used = widths.reduce((a, b) => a + b, 0)
     return (
       <text
         wrapMode="none"
         bg={PAL.panel}
-        onMouseMove={() => !picker() && !cloudOpen() && selected() !== index && setSelected(index)}
+        onMouseMove={() => hoverRow(index)}
         onMouseUp={click(() => {
           if (picker() || cloudOpen()) return
           setSelected(index)
@@ -2166,22 +2716,87 @@ export function App(props: { start?: string } = {}) {
   const pickerHeader = (): JSX.Element =>
     sideLine(<span style={{ fg: PAL.white }}>{pad(" " + pad("NAME", 28) + pad("ALIAS", 10) + pad("COUNT", 8, true), inner())}</span>)
 
-  const textLine = (line: string): JSX.Element => {
+  const filterActive = () => {
     const v = view()
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain"].includes(v.name)) {
+    return v.type === "text" && !!v.filter
+  }
+  const isTriage = () => {
+    const v = view()
+    return v.type === "text" && v.name === "triage" && !v.filter
+  }
+  const targetLines = () => Object.keys(triageTargets()).map(Number).sort((a, b) => a - b)
+  const cursorLine = createMemo(() => {
+    if (!isTriage()) return -1
+    const lines = targetLines()
+    if (!lines.length) return -1
+    const t = triageTargets()
+    return lines.find((i) => `${t[i]!.kind}|${t[i]!.ref}` === triageCursor()) ?? lines[0]!
+  })
+  const moveTriage = (dir: 1 | -1) => {
+    const lines = targetLines()
+    const at = lines.indexOf(cursorLine())
+    const next = lines[Math.max(0, Math.min(lines.length - 1, at + dir))]
+    if (next === undefined) return
+    setTriageCursor(`${triageTargets()[next]!.kind}|${triageTargets()[next]!.ref}`)
+    // keep the line on screen
+    if (next < textStart()) setScroll(Math.max(0, next - 1))
+    else if (next >= textStart() + bodyRows()) setScroll(next - bodyRows() + 3)
+  }
+  const triageRow = (): { kind: string; row: Row } | undefined => {
+    const t = triageTargets()[cursorLine()]
+    if (!t) return undefined
+    const [a, b] = t.ref.includes("/") ? t.ref.split("/") : [undefined, t.ref]
+    return { kind: t.kind, row: { ns: a, name: b!, cells: [] } }
+  }
+
+  // One line of a text page. The page scrolls sideways by `hscroll` columns (a long log line is not cut off, it is reached), and the
+  // right margin carries the vertical scrollbar: a thumb where the window is, a thin track elsewhere.
+  const textLine = (line: string, index = 0): JSX.Element => {
+    const v = view()
+    const hs = hscroll()
+    const vt = thumb(lines().length, bodyRows(), textStart(), bodyRows())
+    const bar = vt ? { thumb: index >= vt.start && index < vt.start + vt.size } : undefined
+    // a key of the secret: its size (or its value, once shown) and a button that shows or hides it
+    if (v.type === "text" && v.name === "secretd") {
+      const key = dataLines(text() ?? "").get(textStart() + index)
+      if (key && !filterActive()) {
+        const value = shown()[key.key]
+        // the value starts where kubectl's own lines put it (alignDescribe made them one column), so the page stays even
+        const raw = lines()[textStart() + index] ?? ""
+        const head = "  " + raw.slice(0, Math.max(0, raw.search(/\d+ bytes$/))) // two columns of margin, like every other line of the page
+        const room = Math.max(10, inner() - head.length - 10)
+        return (
+          <box flexDirection="row" height={1} backgroundColor={PAL.panel} justifyContent="space-between">
+            <box flexDirection="row">
+              <text wrapMode="none" fg={PAL.sky}>
+                {head + valueText(key.bytes, value, room) + "  "}
+              </text>
+              <ChipButton label={value === undefined ? "Show" : "Hide"} onClick={() => showKey(key.key)} />
+            </box>
+            <text wrapMode="none" fg={bar?.thumb ? PAL.sky : PAL.border}>
+              {bar ? (bar.thumb ? "█" : "│") : " "}
+            </text>
+          </box>
+        )
+      }
+    }
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain", "triage", "trace", "node", "secret", "secretd", "db"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "muted" ? PAL.slate : tone === "head" ? PAL.aqua : PAL.sky
-      return sideLine(<span style={{ fg, bold: tone === "head" }}>{pad(" " + shown, inner())}</span>)
+      // the line the cursor is on (triage): a bar in the colour of how bad it is, with dark text, like any selected row
+      const here = isTriage() && textStart() + index === cursorLine()
+      const barColor = tone === "error" ? PAL.orangeRed : tone === "warn" ? PAL.darkOrange : PAL.sky
+      return sideLine(<span style={{ fg: here ? PAL.black : fg, bg: here ? barColor : undefined, bold: tone === "head" || here }}>{pad(" " + shown.slice(hs), inner())}</span>, undefined, bar)
     }
     if (v.type === "text" && v.name === "popeye") {
       const t = line.trimStart()
       const fg = t.startsWith("✖") ? PAL.orangeRed : t.startsWith("!") ? PAL.darkOrange : t.startsWith("✓") ? PAL.navajo : t.startsWith("·") || /^POP-\d+/.test(t) ? PAL.slate : /^[A-Z][A-Z ]+(\s|$)/.test(line) && !line.startsWith(" ") ? PAL.aqua : line.startsWith("  ") && !line.startsWith("   ") ? PAL.white : PAL.sky
-      return sideLine(<span style={{ fg, bold: !line.startsWith(" ") }}>{pad(" " + line, inner())}</span>)
+      return sideLine(<span style={{ fg, bold: !line.startsWith(" ") }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
     }
-    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: PAL.sky }}>{pad(" " + line, inner())}</span>)
+    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: PAL.sky }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
     // Clip across segments so a long line never pushes the frame's edge out.
     let room = inner() - 1
-    const parts = yamlSegments(line).flatMap((segment) => {
+    const parts = yamlSegments(line.slice(hs)).flatMap((segment) => {
       if (room <= 0) return []
       const text = segment.text.length > room ? segment.text.slice(0, room) : segment.text
       room -= text.length
@@ -2195,6 +2810,8 @@ export function App(props: { start?: string } = {}) {
         ))}
         <span>{" ".repeat(Math.max(0, room))}</span>
       </>,
+      undefined,
+      bar,
     )
   }
 
@@ -2206,11 +2823,19 @@ export function App(props: { start?: string } = {}) {
       "<c>        Copy name",
       "<n>        Copy namespace",
       "<d>        Describe",
+      "<e>        Events of the selected object",
       "<y>        Edit YAML in vim (kubectl edit)",
       "<l>        Logs",
       "<shift-l>  Logs Previous",
       "<o>        Show Node (pod)",
-      "<s>        Shell (pod)",
+      "<s>        Shell (pod) / Scale (deployment)",
+      "<r>        Restart (deployment, daemonset)",
+      "<u>        Undo rollout (deployment)",
+      "<f>        Fix selector (service with no pods)",
+      "<space>    Relations of the selected object",
+      "<t>        Traffic path of a service or ingress",
+      "<x>        Reveal the values of a secret (if you may)",
+      "<J>        Owner: pod to replica set, replica set to deployment",
       "<a>        Attach (pod)",
       "<p>        Port-Forward (pod) / Pods (node)",
       "<c r u>    Cordon / Drain / Uncordon (node)",
@@ -2235,6 +2860,7 @@ export function App(props: { start?: string } = {}) {
       "<:pf>      Port-forwards running (pick one to stop)",
       "<:xray>    X-ray tree: dp sts ds rs job cj svc po (:xray dp)",
       "<:pulse>   Cluster at a glance",
+      "<:triage>  Triage: what users feel now, ranked",
       "<:popeye>  Sanitizer: what is broken or risky",
       "<:overview> Every cluster in the kubeconfig",
       "<:warnings> Warning events, merged",
@@ -2315,6 +2941,7 @@ export function App(props: { start?: string } = {}) {
       { title: "GPU: capacity per node and who holds it", footer: ":gpu", value: "gpu", category: "Screens" },
       { title: "Argo CD applications", footer: ":argo", value: "argo", category: "Screens" },
       { title: "KServe inference services", footer: ":isvc", value: "isvc", category: "Screens" },
+      { title: "Triage: what users feel now, ranked", footer: ":triage", value: "triage", category: "Screens" },
       { title: "Sanitizer: what is broken or risky", footer: ":popeye", value: "popeye", category: "Screens" },
       { title: "Port-forwards running", footer: ":pf", value: "pf", category: "Screens" },
       { title: "Bookmarks", footer: ":bm", value: "bm", category: "Screens" },
@@ -2327,7 +2954,7 @@ export function App(props: { start?: string } = {}) {
     const app: PickerItem<string>[] = [
       { title: "Themes and skins", footer: ":theme", value: "theme", category: "App" },
       { title: "All keys", footer: "?", value: "help", category: "App" },
-      { title: "Quit", footer: ":q", value: "q", category: "App" },
+      { title: "Quit", footer: ":qa", value: "qa", category: "App" },
     ]
     return [...saved, ...mine, ...clusterItems, ...kinds.filter((k) => k.category === "Resources"), ...screens, ...app]
   }
@@ -2443,6 +3070,66 @@ export function App(props: { start?: string } = {}) {
     )
   }
 
+  const relationsPicker = (): JSX.Element => {
+    const target = relFor()!
+    const traffic = ["services", "ingresses", "httproutes", "grpcroutes"].includes(target.kind)
+    const items: PickerItem<string>[] = [
+      ...target.rels.map((r) => ({ title: `${r.label}  (${r.refs.length})`, value: `rel:${r.key}`, category: "Relations" })),
+      ...(traffic ? [{ title: "traffic path: where it breaks", value: "x:trace", footer: "t", category: "Look" }] : []),
+      ...(target.kind === "nodes" ? [{ title: "what is promised to its pods", value: "x:node", category: "Look" }] : []),
+      { title: "events of this object", value: "x:events", footer: "e", category: "Look" },
+    ]
+    return (
+      <Picker
+        title={`${target.row.name}: relations`}
+        placeholder="Where do you want to go from here?"
+        items={items}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          if (item.value === "x:trace") return traceScreen(target.kind, target.row)
+          if (item.value === "x:node") return nodeScreen(target.row)
+          if (item.value === "x:events") return objectEvents(target.kind, target.row)
+          const rel = target.rels.find((r) => `rel:${r.key}` === item.value)
+          if (rel) openRel(rel, target.row.name)
+        }}
+      />
+    )
+  }
+
+  const selectorPicker = (): JSX.Element => {
+    const target = selectorFor()!
+    return (
+      <Picker
+        title={`Selector for ${target.row.name}`}
+        placeholder="Pick the labels its pods carry"
+        items={target.candidates.map((c) => ({ title: selectorText(c.selector), value: JSON.stringify(c.selector), footer: `${c.from}, ${c.ready}/${c.pods} ready` }))}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          const c = target.candidates.find((x) => JSON.stringify(x.selector) === item.value)
+          if (c) applySelector(target.row, c.selector, c.pods, c.ready)
+        }}
+      />
+    )
+  }
+
+  const scalePicker = (): JSX.Element => {
+    const target = scaleFor()!
+    return (
+      <Picker
+        title={`Scale ${target.row.name} to`}
+        placeholder="Replicas"
+        items={[0, 1, 2, 3, 5].map((n) => ({ title: String(n), value: String(n), footer: n === 0 ? "stops it: nothing runs" : n === 1 ? "the usual for stage" : undefined }))}
+        onClose={() => setPicker(undefined)}
+        onSelect={(item) => {
+          setPicker(undefined)
+          scaleTo(target.kind, target.row, Number(item.value))
+        }}
+      />
+    )
+  }
+
   const themesPicker = (): JSX.Element => {
     const before = themeName()
     return (
@@ -2511,15 +3198,39 @@ export function App(props: { start?: string } = {}) {
     // each `back()` resets the screen state, so go one level at a time
     while (store.stack.length > level + 1 && store.stack.length > 1) back()
   }
-  const crumbs = (): JSX.Element =>
-    crumbsLine(
-      store.stack.map((item) =>
-        item.type === "table" ? item.kind : item.type === "xray" ? `xray ${item.kind}` : item.type === "containers" ? "containers" : item.type === "text" ? item.name : item.type,
-      ),
-      (level) => !picker() && !cloudOpen() && backTo(level),
-    )
+  // The path with what was picked at each step: `nodes (all)  ›  workloads (deployments)  ›  namespaces (ticketrush)`.
+  // Names are cut to fit the width, as short as needed, so a deep path never runs off the screen.
+  const crumbLabels = (): { labels: string[]; skipped: number } => {
+    const stack = store.stack
+    const make = (max: number) =>
+      stack.map((item, index) => {
+        const base = item.type === "table" ? (item.label ?? item.kind) : item.type === "xray" ? `xray ${item.kind}` : item.type === "containers" ? "containers" : item.type === "text" ? item.name : item.type
+        const picked = index < stack.length - 1 && (item.type === "table" || item.type === "containers" || item.type === "resources") ? (item.selKey ?? "").split("/").slice(1).join("/") : ""
+        if (!picked) return base
+        return `${base} (${picked.length > max ? picked.slice(0, Math.max(1, max - 1)) + "…" : picked})`
+      })
+    const width = (labels: string[]) => labels.reduce((sum, label) => sum + label.length, 0) + (labels.length - 1) * 5 + 2
+    let labels = make(24)
+    for (let max = 20; max >= 4 && width(labels) > W(); max -= 2) labels = make(max)
+    // Still too wide: the oldest steps give way to an ellipsis, so the current place and its parents stay readable.
+    let skipped = 0
+    while (width(labels) > W() && labels.length - skipped > 2) {
+      skipped++
+      labels = ["…", ...make(4).slice(skipped)]
+    }
+    return { labels, skipped }
+  }
+  const crumbs = (): JSX.Element => {
+    const { labels, skipped } = crumbLabels()
+    // the ellipsis stands for the first `skipped` steps: a click on it goes to the last of them
+    return crumbsLine(labels, (level) => !picker() && !cloudOpen() && backTo(skipped ? (level === 0 ? skipped - 1 : level + skipped - 1) : level))
+  }
 
-  const flashLine = (): JSX.Element => chromeFlashLine({ width: W(), flash: flash() })
+  const flashLine = (): JSX.Element => {
+    const v = view() as { type: string; kind?: string; name?: string }
+    const picked = renderer.hasSelection
+    return chromeFlashLine({ width: W(), flash: flash(), hints: hintLine(hintsFor(v, { readOnly: readOnlyNow(), selecting: picked }), W() - 6) })
+  }
 
   // ---- x-ray and pulse drawing ---------------------------------------------------------------------------------
 
@@ -2547,7 +3258,7 @@ export function App(props: { start?: string } = {}) {
       <text
         wrapMode="none"
         bg={PAL.panel}
-        onMouseMove={() => !picker() && !cloudOpen() && selected() !== index && setSelected(index)}
+        onMouseMove={() => hoverRow(index)}
         onMouseUp={click(() => {
           if (picker() || cloudOpen()) return
           setSelected(index)
@@ -2599,6 +3310,11 @@ export function App(props: { start?: string } = {}) {
       height={dimensions().height}
       backgroundColor={PAL.bg}
       onMouseScroll={wheel}
+      onMouseUp={() => {
+        // letting go of a selection copies it, as a terminal does; esc clears it
+        const picked = renderer.hasSelection ? renderer.getSelection()?.getSelectedText() : ""
+        if (picked && picked.trim()) copy(picked, "Selection")
+      }}
     >
       {Array.from({ length: HEADER_ROWS }, (_, index) => headerLine(index))}
       <box flexDirection="column" paddingLeft={1} paddingRight={1}>
@@ -2609,7 +3325,7 @@ export function App(props: { start?: string } = {}) {
           {padLines(bodyRows() - helpBody().length)}
         </Match>
         <Match when={view().type === "text"}>
-          {textWindow().map((line) => textLine(line))}
+          {textWindow().map((line, index) => textLine(line, index))}
           {padLines(bodyRows() - textWindow().length)}
         </Match>
         <Match when={(view().type === "xray" || view().type === "pulse") && loadError() && !(view().type === "xray" ? xrayRoots().length : pulseData())}>
@@ -2643,6 +3359,9 @@ export function App(props: { start?: string } = {}) {
       {flashLine()}
       <Show when={picker() === "commands"}>{untrack(commandsPicker)}</Show>
       <Show when={picker() === "sort"}>{untrack(sortPicker)}</Show>
+      <Show when={picker() === "scale" && scaleFor()}>{untrack(scalePicker)}</Show>
+      <Show when={picker() === "selector" && selectorFor()}>{untrack(selectorPicker)}</Show>
+      <Show when={picker() === "relations" && relFor()}>{untrack(relationsPicker)}</Show>
       <Show when={picker() === "themes"}>{untrack(themesPicker)}</Show>
       <Show when={picker() === "ports" && forwardTo()}>{untrack(portsPicker)}</Show>
       <Show when={picker() === "forwards"}>{untrack(forwardsPicker)}</Show>

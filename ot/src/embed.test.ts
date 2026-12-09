@@ -89,10 +89,12 @@ test("the client sends redacted text in batches of ten and checks what comes bac
 })
 
 test("configuration comes from the environment, and no key means no embeddings (not a crash)", () => {
-  expect(embedConfig({})).toBeUndefined()
-  expect(embedConfig({ HM_EMBED_URL: "https://x/v1" })).toBeUndefined()
-  expect(embedConfig({ HM_EMBED_URL: "https://x/v1/", DASHSCOPE_API_KEY: "k" })).toMatchObject({ url: "https://x/v1", model: "text-embedding-v3" })
-  expect(embedConfig({ HM_EMBED_URL: "u", HM_EMBED_KEY: "k", HM_EMBED_MODEL: "m", HM_EMBED_DIMS: "512" })).toMatchObject({ model: "m", dims: 512 })
+  // an empty config directory: this must not depend on the embeddings.yaml of whoever runs the test
+  const empty = { HM_CONFIG_DIR: "/nonexistent/hm-test" }
+  expect(embedConfig({ ...empty })).toBeUndefined()
+  expect(embedConfig({ ...empty, HM_EMBED_URL: "https://x/v1" })).toBeUndefined()
+  expect(embedConfig({ ...empty, HM_EMBED_URL: "https://x/v1/", DASHSCOPE_API_KEY: "k" })).toMatchObject({ url: "https://x/v1", model: "text-embedding-v3" })
+  expect(embedConfig({ ...empty, HM_EMBED_URL: "u", HM_EMBED_KEY: "k", HM_EMBED_MODEL: "m", HM_EMBED_DIMS: "512" })).toMatchObject({ model: "m", dims: 512 })
 })
 
 test("indexing sends only what is new or changed, and forgets what is gone", async () => {

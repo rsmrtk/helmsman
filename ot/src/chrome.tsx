@@ -76,6 +76,8 @@ export function headerLine(input: {
   subline?: string
   /** replaces the `k8s <version>` text */
   detail?: string
+  /** what is wrong right now, on every page: who feels it, what is degraded, what cleared lately */
+  badge?: { level: "broken" | "degraded" | "recovering" | "healthy"; users: number; degraded: number; cleared: number; clearFor: number }
 }): JSX.Element {
   const centred = (text: string) => " ".repeat(Math.max(0, Math.floor((input.width - text.length) / 2)))
   // Row 0: a back arrow at the left and a theme button at the right, both clickable.
@@ -94,15 +96,20 @@ export function headerLine(input: {
   if (input.index === 1) {
     const k8s = input.detail ?? (input.version ? "k8s " + input.version.replace(/-eks.*$/, "") : "")
     const mode = input.modeText ?? (input.readOnly ? "read-only" : "read-write")
-    const chip = input.name ?? "helmsman"
-    const plain = ` ${chip}   ${input.context}  ${mode}   ${k8s}   v${input.app}`
+    // no logo chip for hm itself; a chip only names a different screen (aws)
+    const chip = input.name && input.name !== "helmsman" ? input.name : ""
+    const b = input.badge
+    // always there once the cluster has been read, so "is something wrong?" never depends on the absence of a mark
+    const badge = !b ? "" : b.level === "broken" ? `✖ ${b.users} broken${b.degraded ? `  ▲ ${b.degraded}` : ""}` : b.level === "degraded" ? `▲ ${b.degraded} degraded` : b.level === "recovering" ? `↻ recovering ${Math.round(b.clearFor / 1000)}s` : "● ok"
+    const plain = `${chip ? ` ${chip}   ` : ""}${input.context}  ${mode}   ${k8s}   v${input.app}${badge ? "   " + badge : ""}`
     return (
       <text wrapMode="none">
         <span>{centred(plain)}</span>
-        <span style={{ fg: PAL.black, bg: PAL.orange, bold: true }}>{` ${chip} `}</span>
-        <span style={{ fg: PAL.white, bold: true }}>{"  " + input.context}</span>
+        {chip ? <span style={{ fg: PAL.black, bg: PAL.orange, bold: true }}>{` ${chip} `}</span> : null}
+        <span style={{ fg: PAL.white, bold: true }}>{(chip ? "  " : "") + input.context}</span>
         <span style={{ fg: input.readOnly ? PAL.darkOrange : PAL.navajo }}>{"  " + mode}</span>
         <span style={{ fg: PAL.slate }}>{"   " + k8s + "   v" + input.app}</span>
+        {badge ? <span style={{ fg: b!.level === "broken" ? PAL.orangeRed : b!.level === "healthy" ? PAL.navajo : PAL.darkOrange, bold: true }}>{"   " + badge}</span> : null}
       </text>
     )
   }
@@ -155,16 +162,32 @@ export function topBorder(input: { width: number; color: ColorInput; title: JSX.
   )
 }
 
-export function bottomBorder(input: { width: number; color: ColorInput }): JSX.Element {
-  return <text wrapMode="none" bg={PAL.panel}>{" ".repeat(input.width)}</text>
+// The line under the page. When a text is wider than the screen it carries the horizontal scrollbar: a thin track and a heavier
+// thumb that says how much of the width shows and where.
+export function bottomBorder(input: { width: number; color: ColorInput; bar?: { start: number; size: number; onPick?: (cell: number) => void } }): JSX.Element {
+  if (!input.bar) return <text wrapMode="none" bg={PAL.panel}>{" ".repeat(input.width)}</text>
+  const track = Math.max(0, input.width - 2)
+  const { start, size } = input.bar
+  const pick = input.bar.onPick
+  return (
+    <text wrapMode="none" bg={PAL.panel} onMouseDown={(e: any) => pick?.(e.x - 1)} onMouseDrag={(e: any) => pick?.(e.x - 1)}>
+      <span> </span>
+      <span style={{ fg: PAL.border }}>{"─".repeat(start)}</span>
+      <span style={{ fg: PAL.sky, bold: true }}>{"━".repeat(size)}</span>
+      <span style={{ fg: PAL.border }}>{"─".repeat(Math.max(0, track - start - size))}</span>
+      <span> </span>
+    </text>
+  )
 }
 
-export function sideLine(input: { color: ColorInput; children: JSX.Element; background?: ColorInput }): JSX.Element {
+// One line of the page. `bar` puts a cell of the vertical scrollbar in the right margin (a thumb or a piece of track), and
+// `onBar` hears a press or a drag in that margin, so the bar can be clicked and dragged.
+export function sideLine(input: { color: ColorInput; children: JSX.Element; background?: ColorInput; bar?: { thumb: boolean }; onBar?: (e: any) => void }): JSX.Element {
   return (
-    <text wrapMode="none" bg={PAL.panel}>
+    <text wrapMode="none" bg={PAL.panel} onMouseDown={input.onBar} onMouseDrag={input.onBar}>
       <span> </span>
       <span style={{ bg: input.background }}>{input.children}</span>
-      <span> </span>
+      {input.bar ? <span style={{ fg: input.bar.thumb ? PAL.sky : PAL.border, bold: input.bar.thumb }}>{input.bar.thumb ? "█" : "│"}</span> : <span> </span>}
     </text>
   )
 }
@@ -254,7 +277,23 @@ export function crumbsLine(labels: string[], onPick?: (index: number) => void): 
   )
 }
 
-export function flashLine(input: { width: number; flash: Flash | undefined }): JSX.Element {
+export function flashLine(input: { width: number; flash: Flash | undefined; hints?: { key: string; desc: string }[] }): JSX.Element {
+  // with nothing to say, the line shows the keys of this page
+  if (!input.flash && input.hints?.length) {
+    const plain = input.hints.map((h) => `${h.key} ${h.desc}`).join("   ")
+    const left = Math.max(0, Math.floor((input.width - plain.length) / 2))
+    return (
+      <text wrapMode="none">
+        <span>{" ".repeat(left)}</span>
+        {input.hints.map((h, i) => (
+          <>
+            <span style={{ fg: PAL.dodger, bold: true }}>{h.key}</span>
+            <span style={{ fg: PAL.slate }}>{" " + h.desc + (i < input.hints!.length - 1 ? "   " : "")}</span>
+          </>
+        ))}
+      </text>
+    )
+  }
   if (!input.flash) return <text> </text>
   const left = Math.max(0, Math.floor((input.width - input.flash.text.length) / 2))
   return (
@@ -262,6 +301,24 @@ export function flashLine(input: { width: number; flash: Flash | undefined }): J
       <span>{" ".repeat(left)}</span>
       <span style={{ fg: input.flash.error ? PAL.orangeRed : PAL.navajo, bold: input.flash.error }}>{input.flash.text}</span>
     </text>
+  )
+}
+
+// A button like back and theme: filled with the theme's selection colours while the pointer is over it, and it answers a click.
+export function ChipButton(props: { label: string; onClick: () => void }): JSX.Element {
+  const [hot, setHot] = createSignal(false)
+  return (
+    <box
+      flexShrink={0}
+      backgroundColor={hot() ? theme.primary : undefined}
+      onMouseMove={() => !hot() && setHot(true)}
+      onMouseOver={() => setHot(true)}
+      onMouseOut={() => setHot(false)}
+      onMouseUp={click(props.onClick)}>
+      <text wrapMode="none" fg={hot() ? theme.selectedListItemText : PAL.white}>
+        {` ${props.label} `}
+      </text>
+    </box>
   )
 }
 

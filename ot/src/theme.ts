@@ -2,6 +2,7 @@ import { RGBA } from "@opentui/core"
 import { createSignal } from "solid-js"
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { SKINS } from "./skins-data"
+import { adaptTheme } from "./adapt"
 import { SKIN_NAMES, skinToTheme } from "./skins"
 import { homedir } from "node:os"
 import path from "node:path"
@@ -199,7 +200,7 @@ const cache = new Map<string, Theme>()
 const resolved = (n: string) => {
   if (!cache.has(n)) {
     const json = THEME_JSON[n] ?? skinToTheme(skinSource(n) ?? "") ?? THEME_JSON.rsmrtk!
-    cache.set(n, resolveTheme(json as any, "dark"))
+    cache.set(n, adaptTheme(resolveTheme(json as any, "dark")))
   }
   return cache.get(n)!
 }

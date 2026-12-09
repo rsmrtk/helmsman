@@ -7,6 +7,7 @@
 // pages too. What each name means is spelled out here.
 import { RGBA } from "@opentui/core"
 import { tint, type Theme } from "./theme"
+import { isScaledToZero } from "./inspect"
 
 const MAP = {
   black: (t: Theme) => t.selectedListItemText, // text on a filled highlight (the cursor)
@@ -81,7 +82,7 @@ export const NAMESPACED_KINDS = KINDS.slice(0, 14)
 
 // Resource kinds that live outside any namespace: they ignore the namespace
 // hotkeys and titled `(all)`.
-export const CLUSTER_SCOPED = new Set(["contexts", "namespaces", "nodes", "persistentvolumes", "storageclasses", "customresourcedefinitions"])
+export const CLUSTER_SCOPED = new Set(["contexts", "home", "clusterwide", "namespaces", "ingressclasses", "gatewayclasses", "clusterroles", "clusterrolebindings", "priorityclasses", "runtimeclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations", "nodes", "persistentvolumes", "storageclasses", "customresourcedefinitions"])
 
 export function resolveKind(token: string): KindDef {
   const word = token.trim().toLowerCase()
@@ -146,7 +147,7 @@ export function sortRows(table: Table, sort: Sort): Row[] {
   const pinned = table.rows.filter((row) => row.name === "all" && row.ns === undefined)
   const rows = table.rows.filter((row) => !pinned.includes(row))
   const sign = sort.desc ? -1 : 1
-  const age = sort.column === "AGE"
+  const age = sort.column === "AGE" || sort.column === "LAST SEEN" || sort.column === "FIRST SEEN"
   rows.sort((a, b) => {
     const left = a.cells[index] ?? ""
     const right = b.cells[index] ?? ""
@@ -183,7 +184,20 @@ const PENDING_STATUS = /(pending|creating|init:|podinitializing|containercreatin
 
 // What colour a row is drawn in — the stock skin: errors orange-red, pending
 // dark orange, completed grey, terminating purple, everything else sky blue.
-export function rowColor(table: Table, row: Row): RGBA {
+// How bad the row's PROBLEMS cell says it is: "✖" someone feels it, "▲" degraded. The mark is the cell's first character.
+export function problemSeverity(table: Table, row: Row): "error" | "warn" | undefined {
+  const at = table.columns.indexOf("PROBLEMS")
+  const mark = at >= 0 ? (row.cells[at] ?? "").trimStart()[0] : undefined
+  return mark === "✖" ? "error" : mark === "▲" ? "warn" : undefined
+}
+
+export function rowColor(table: Table, row: Row, kind?: string): RGBA {
+  // an event of type Warning is amber in the events list: the one thing to find in fifty lines must not look like the other forty-nine
+  const type = row.cells[table.columns.indexOf("TYPE")]
+  if (type === "Warning" && table.columns.includes("REASON")) return PAL.darkOrange
+  // a problem lights the whole row in the theme's colour for it, whatever else the row says
+  const severity = problemSeverity(table, row)
+  if (severity) return severity === "error" ? PAL.orangeRed : PAL.darkOrange
   const status = row.cells[table.columns.indexOf("STATUS")] ?? ""
   if (status) {
     if (/terminating/i.test(status)) return PAL.purple
@@ -192,6 +206,8 @@ export function rowColor(table: Table, row: Row): RGBA {
     if (/(completed|succeeded)/i.test(status)) return PAL.slate
   }
   const ready = row.cells[table.columns.indexOf("READY")] ?? ""
+  // A scaled-down deployment is 0/0: Kubernetes calls that healthy and nothing in a plain table is red, yet nothing runs.
+  if (kind && isScaledToZero(kind, ready)) return PAL.orangeRed
   const fraction = /^(\d+)\/(\d+)$/.exec(ready)
   // Running but not every container ready yet.
   if (fraction && fraction[1] !== fraction[2]) return PAL.darkOrange
@@ -199,9 +215,10 @@ export function rowColor(table: Table, row: Row): RGBA {
 }
 
 // Numbers read better flush right, as in helmsman: the digits of a column line up.
-const RIGHT = new Set(["RESTARTS", "PODS", "CPU", "CPU/A", "%CPU", "%CPU/R", "%CPU/L", "MEM", "MEM/A", "%MEM", "%MEM/R", "%MEM/L", "GPU/A", "GPU/C", "SH-GPU/A", "SH-GPU/C", "TAINTS"])
-export function isRightAligned(column: string): boolean {
-  return RIGHT.has(column)
+// Every column is left-aligned: a header and its values start at the same place, and the gaps between columns are equal.
+// Right-aligned numbers put different amounts of empty space on the left of different columns, which reads as uneven.
+export function isRightAligned(_column: string): boolean {
+  return false
 }
 
 // When the terminal is too narrow for every column, these go first (least
@@ -213,21 +230,20 @@ export const DROP_ORDER = [
 ]
 
 
-// YAML colours from the IntelliJ scheme "Ayu Dark copy" (colors/*.icls):
-// YAML_SCALAR_KEY, YAML_SIGN, YAML_SCALAR_VALUE, YAML_SCALAR_STRING,
-// DEFAULT_CONSTANT and DEFAULT_LINE_COMMENT, so a manifest reads the same here
-// as it does in the editor.
+// YAML takes its colours from the theme, so it changes with it and keeps the contrast the theme was adapted to:
+// keys are the primary colour, values the success colour, strings the info colour, numbers and booleans the accent,
+// anchors and block markers the secondary, comments the muted text.
 export const YAML_COLORS = {
-  key: "#70b0ff",
-  sign: "#205ff1",
-  value: "#84e176",
-  string: "#4fd6be",
-  constant: "#d2a6ff",
-  comment: "#636a72",
-  plain: "#cdd6f4",
-} as const
+  get key() { return theme.primary },
+  get sign() { return theme.secondary },
+  get value() { return theme.success },
+  get string() { return theme.info },
+  get constant() { return theme.accent },
+  get comment() { return theme.textMuted },
+  get plain() { return theme.text },
+}
 
-export type Segment = { text: string; fg: string }
+export type Segment = { text: string; fg: RGBA }
 
 function yamlValue(value: string): Segment[] {
   if (!value) return []
@@ -277,7 +293,7 @@ export function didYouMean(typed: string, known: string[]): string | undefined {
 }
 
 export function knownCommands(): string[] {
-  return [...KINDS.flatMap((item) => [item.kind, ...item.aliases]), "quit", "help", "ctx", "overview", "diff", "gpu", "drift", "warnings", "warn", "cloud", "init", "brain", "last", "backlog", "recall", "lessons", "confirm", "incident", "incidents", "note", "todo", "resolve", "mitigate", "pm", "audit", "policy", "aws", "gcp", "azure", "xray", "pulse", "popeye", "bookmarks", "pf", "plugins", "theme"]
+  return [...KINDS.flatMap((item) => [item.kind, ...item.aliases]), "quit", "qa", "help", "ctx", "overview", "diff", "gpu", "drift", "warnings", "warn", "cloud", "init", "brain", "last", "backlog", "recall", "lessons", "confirm", "incident", "incidents", "note", "todo", "resolve", "mitigate", "pm", "audit", "policy", "aws", "gcp", "azure", "xray", "pulse", "popeye", "triage", "tr", "db", "bookmarks", "pf", "plugins", "theme"]
 }
 
 // An ARN is long and says little: keep the name after `cluster/` (or the last path segment) and cut anything still

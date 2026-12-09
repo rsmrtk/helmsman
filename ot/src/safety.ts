@@ -14,13 +14,13 @@ import { redactSecrets } from "./embed"
 //              the one before it, so an edit or a deleted line is detectable. If the record cannot be written, the
 //              action is refused: an unrecorded change is worse than a refused one.
 
-export type Action = "delete" | "drain" | "cordon" | "uncordon" | "edit" | "exec" | "plugin" | "portforward" | "import" | "mode"
+export type Action = "delete" | "drain" | "cordon" | "uncordon" | "edit" | "exec" | "plugin" | "portforward" | "import" | "mode" | "scale" | "restart" | "rollback" | "reveal"
 export type Mode = "readonly" | "readwrite"
 export type Effect = "deny" | "confirm" | "allow"
 
 // what each action is to the cluster: `mutate` changes it, `access` opens a way in, `local` only touches this machine
 export const ACTION_CLASS: Record<Action, "mutate" | "access" | "local"> = {
-  delete: "mutate", drain: "mutate", cordon: "mutate", uncordon: "mutate", edit: "mutate", exec: "mutate", plugin: "mutate",
+  delete: "mutate", drain: "mutate", cordon: "mutate", uncordon: "mutate", edit: "mutate", exec: "mutate", plugin: "mutate", scale: "mutate", restart: "mutate", rollback: "mutate", reveal: "access",
   portforward: "access", import: "local", mode: "local",
 }
 
