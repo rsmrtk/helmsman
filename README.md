@@ -185,6 +185,106 @@ Everything works from the keyboard and from the mouse, through the same code: cl
 a pop-up (or outside it to close), click a column header to sort (again to reverse), click an earlier crumb at the bottom to
 go back to that screen, `‹ back` and `◐ theme` at the top, the wheel to scroll, and a corner pop-up to dismiss it.
 
+#### Investigating top-down: the shape of Kubernetes, one page per level
+
+hm follows how Kubernetes is built (see `docs/k8s-entities.md`). Enter goes one level down, each level is its own page, and
+the crumbs at the bottom (with what you picked at each step) go back up:
+
+```
+cluster ─┬─ Problems now        what users feel, ranked (the triage)
+         ├─ Namespaces ── namespace ── category ── kind list ── object ── its children ... ── containers
+         ├─ Nodes ── node ── the pods running on it (shown, not owned)
+         └─ Cluster-wide ── volumes, storage classes, ingress classes, roles, webhooks, CRDs
+```
+
+A namespace page lists its categories (Workloads, Network, Config, Storage, Access, Scaling and limits, Events) with counts and a
+PROBLEMS column, so a problem is visible from above before you open anything. Network shows Gateway API kinds when the cluster has them.
+
+Under an object, Enter goes to its first child, read from what the objects say about each other (owner references, label
+selectors, backend references), not guessed from names: deployment to replica sets to pods to containers; service to endpoint
+slices to pods; ingress to its services; route to its services; autoscaler to its target; claim to volume; config map or secret to
+the pods that read it.
+
+**Space** on any object opens the menu of its relations, up, sideways and down: owner, node, the services that select a pod, the
+ingresses that route to a service, config maps, secrets, claims, service account, network policies, disruption budgets, events.
+`J` goes straight to the owner, `p` on a deployment to its pods.
+
+Lists carry a PROBLEMS column for what a plain `get` hides: a service that selects no pod, a service whose pods are not ready,
+an ingress whose backend is missing, has no such port or nobody behind it, a deployment scaled to 0 (red), an autoscaler that cannot
+scale, a claim that is not bound, a quota at its limit. Services also show SELECTS and ENDPOINTS.
+
+`x` on a secret shows its values (decoded) on one screen, if the cluster lets you read it (a forbidden answer is shown as it is) and your
+policy allows the action `reveal`. Lists and the relation index never hold a value; the audit trail records the name of the secret and
+never a value. Every table is left-aligned, so a header and its values start in the same place and the gaps between columns are equal;
+`describe` pages put every `Key:` value on one column.
+
+Every theme is adapted when it is loaded: a colour that fails the rules below is moved as little as possible and keeps its hue, and a
+theme that already passes is left alone. Body text reaches 4.5:1 against the background, hints 3.5:1, every other colour 3:1, error and
+warning 3.5:1; red and amber are pulled apart when a theme makes them neighbours (20 of the 33 themes did); the text on the cursor
+reads on primary, error and warning. YAML takes its colours from the theme too. `src/adapt.ts` holds the rules and the audit, and the
+tests run it over every theme.
+
+`:q` goes back one step (it leaves hm only from the first page, like vim closing a window); `:qa`, `:quit` and `:exit` leave at once.
+**Problems now** refreshes itself every few seconds, and a problem that clears stays listed for ten minutes as cleared, with how many
+times it came back, so a flapping problem reads as one flapping problem instead of "nothing is failing" and then "a problem" again.
+
+**Reading a log or any text page:** the page scrolls up and down (wheel, arrows, `g` `G`) and sideways (`←` `→`, `shift` for a bigger step, `0` and
+`$` for the start and the end of the longest line, or the wheel with shift held), so a long line is reached instead of cut. A scrollbar
+sits on the right (a thumb that you can click and drag) and, when something is wider than the screen, another along the bottom. The
+title shows which lines are on screen (`76-100/100`). Drag with the mouse to select; letting go copies the selection, `c` copies the
+selection (or all of it when nothing is selected) and the first `esc` lets go of it.
+
+The bottom line shows the keys of the page you are on, with what Enter does here. The header shows what is wrong on every page
+(`✖` users feel it, `▲` degraded, `· n cleared` recently); `!` opens it from anywhere. On the problems page the cursor moves over the
+findings: Enter opens the object, `l` its logs, `e` its events, `d` describes it.
+
+`:db` (or the Database row of the cluster page) shows the database: connections, the oldest open transactions, who waits for whom, and
+which **pod** each client IP is, flagging a pod nothing owns. hm holds no database credentials: it runs the command you put in
+`~/.config/hm/db.yaml` (`command: [...]`), which must run the SQL it passes in `ARGS` and print the result.
+
+While an incident is open (`:incident new ...`) hm writes on its timeline what it sees appear and clear (`hm saw: ...`,
+`hm saw it clear: ...`) next to what you did, so the time to detect and the time to recover are on it without being written by hand.
+
+A secret's page (Enter on it) shows each key with its size and a **Show** button, like the back button: it fills when the pointer is over
+it, a click reveals that value (through the same guard and audit as `x`) and the button becomes **Hide**.
+
+A problem lights the row, it does not sit in a cell on the side: the PROBLEMS cell opens with a mark (`✖` someone feels it, `▲`
+degraded, `·` only worth knowing) and the whole row, and the cursor on it, take the theme's error colour (`▲`: its warning colour).
+The pages above the lists do the same, so a red Network row on the namespace page leads you to the service that is red below it.
+
+**The answer is a state, not a reading.** The header of every page carries it, and so does the problems page, in one word that does not
+flicker: `✖ broken` (users feel something), `▲ degraded`, `↻ recovering` (nothing failing right now, but a problem was there a moment
+ago: it counts as healthy only after a minute without one) or `● ok`. A problem that clears stays listed as cleared with how long it
+lasted and how often it came back, and every finding says how long it has been going on. Things that are only worth knowing never decide
+the state; they are counted and listed on `m`.
+
+**Problems now** (the first row of the cluster page, or `:triage`) is those same checks over the whole cluster, ranked by who feels
+them: what users feel, what is degraded, what is worth knowing. Each finding says why, what to do, and **how to reach the object in
+hm** (namespace, category, kind, name). It covers: a service that selects no pod or whose pods are not ready, a `targetPort` no
+container declares, the cluster's own DNS, an ingress with a missing backend, a wrong port, nobody behind it, no load balancer
+address or no class, a route to nowhere; a workload scaled to 0, not ready, stuck, or unable to create pods (a quota, an admission
+rule); pods crash-looping, OOM-killed, not ready, evicted, stuck terminating, stuck creating, or reading a config map or secret that
+does not exist; failed jobs, suspended cron jobs, autoscalers that cannot scale, unbound claims; nodes not ready, under pressure,
+cordoned, full or overcommitted; quotas at their limit, disruption budgets that allow none, network policies that deny all ingress,
+a namespace stuck terminating; and the cluster's warning events. It says what it cannot see (load balancer health, IAM, certificates,
+errors in the app, the database).
+
+`t` on a service or ingress opens its **traffic path** from the outside in (load balancer, ingress, service, endpoints, pods, port)
+with the first broken step marked and a likely fix. It reads Kubernetes only: a load balancer's own health checks are not read.
+
+| Key | On | What it does |
+| --- | --- | --- |
+| `space` | any object | relations menu |
+| `J`, `p` | object, deployment | owner (up), pods |
+| `t` | service, ingress, route | traffic path |
+| `e` | any object | its events |
+| `f` | service | fix a selector that matches no pod (picks the labels its pods carry) |
+| `s` `r` `u` | deployment | scale, restart, undo rollout |
+
+Every change goes through the same guard as delete: read-only mode refuses it, the policy can deny or require a
+confirmation, and each attempt is in the audit trail. The pages read everything in one `kubectl get` of the main kinds across the
+cluster, kept for a few seconds; on a very large cluster that read is the cost to watch.
+
 #### Safety: read-only by default, a policy, and a record of everything
 
 helmsman 2.3 starts **read-only**: nothing that changes a cluster (delete, drain, cordon, edit, a shell, a dangerous plugin)
@@ -200,7 +300,7 @@ default_mode: readonly
 modes:
   - {context: "*prod*", mode: readonly, locked: true}   # cannot be switched to read-write
 rules:
-  - match: {action: exec}                  # delete drain cordon uncordon edit exec plugin portforward import
+  - match: {action: exec}                  # delete drain cordon uncordon edit exec plugin portforward import scale restart rollback reveal
     effect: deny                           # deny | confirm | allow
     reason: no shells on managed clusters
   - match: {action: delete, namespace: "kube-*"}
