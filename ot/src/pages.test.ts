@@ -1,0 +1,112 @@
+import { describe, expect, test } from "bun:test"
+import { groupItems } from "./graph"
+import { categoryTable, clusterWideTable, decorate, eventSummary, eventsSentence, homeTable, nsHomeTable } from "./pages"
+
+const meta = (name: string, labels?: any) => ({ name, namespace: "app", labels })
+const pod = { kind: "Pod", metadata: meta("p", { app: "a" }), spec: {}, status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } }
+const svcOk = { kind: "Service", metadata: meta("ok"), spec: { selector: { app: "a" }, ports: [{ port: 80 }] } }
+const svcBad = { kind: "Service", metadata: meta("bad"), spec: { selector: { app: "zzz" }, ports: [{ port: 80 }] } }
+const it = groupItems([pod, svcOk, svcBad, { kind: "Deployment", metadata: meta("d"), spec: { replicas: 0 }, status: {} }, { kind: "ConfigMap", metadata: meta("c") }])
+
+test("the namespace page lists every category with counts, and the problems show up where they live", () => {
+  const t = nsHomeTable(it, false)
+  expect(t.rows.map((r) => r.name)).toEqual(["workloads", "network", "config", "storage", "access", "scaling", "events"])
+  const network = t.rows.find((r) => r.name === "network")!
+  expect(network.cells[1]).toContain("2 services")
+  expect(network.cells[2]).toBe("✖ 1") // the service that selects no pod, someone feels it
+  expect(t.rows.find((r) => r.name === "workloads")!.cells[2]).toBe("✖ 1") // scaled to 0
+  expect(t.rows.find((r) => r.name === "config")!.cells[2]).toBe("")
+})
+
+test("gateway kinds appear only when the cluster has Gateway API", () => {
+  expect(categoryTable(it, "network", false).rows.map((r) => r.name)).not.toContain("gateways")
+  expect(categoryTable(it, "network", true).rows.map((r) => r.name)).toContain("gateways")
+})
+
+test("a category lists its kinds with counts", () => {
+  const t = categoryTable(it, "workloads", false)
+  expect(t.rows.find((r) => r.name === "deployments")!.cells.slice(0, 3)).toEqual(["Deployments", "1", "✖ 1"])
+  expect(categoryTable(it, "nonsense", false).rows).toEqual([])
+})
+
+test("the cluster home leads with what users feel", () => {
+  const hot = homeTable(it, { users: 2, degraded: 1, level: "broken" }, 5).rows[0]!
+  expect(hot.cells[2]).toBe("✖ 3")
+  expect(hot.cells[1]).toContain("✖ BROKEN: 2 users feel, 1 degraded")
+  expect(homeTable(it, { users: 0, degraded: 2, level: "degraded" }, 5).rows[0]!.cells[1]).toContain("▲ DEGRADED")
+  expect(homeTable(it, { users: 0, degraded: 0, level: "healthy" }, 5).rows[0]!.cells[1]).toBe("● healthy: nothing is failing")
+  const blip = homeTable(it, { users: 0, degraded: 0, cleared: 2, level: "recovering", clearFor: 25000 }, 5).rows[0]!
+  expect(blip.cells[1]).toContain("↻ recovering: no problem for 25s")
+  expect(blip.cells[2]).toBe("▲ ↻")
+  expect(homeTable(it, undefined, 5).rows[0]!.cells[1]).toContain("reading")
+  expect(homeTable(it, { users: 0, degraded: 0, level: "healthy" }, 5).rows.map((r) => r.name)).toEqual(["problems", "namespaces", "nodes", "database", "clusterwide"])
+})
+
+test("cluster-wide counts", () => {
+  const w = groupItems([{ kind: "PersistentVolume", metadata: { name: "pv1" }, spec: {} }])
+  expect(clusterWideTable(w, false).rows.find((r) => r.name === "persistentvolumes")!.cells[1]).toBe("1")
+})
+
+test("a list gets a PROBLEMS column, and services also what is behind them", () => {
+  const table = { columns: ["NAME", "TYPE"], rows: [{ name: "ok", cells: ["ok", "ClusterIP"] }, { name: "bad", cells: ["bad", "ClusterIP"] }] }
+  const d = decorate("services", table, it, "app")
+  expect(d.columns).toEqual(["NAME", "TYPE", "SELECTS", "ENDPOINTS", "PROBLEMS"])
+  expect(d.rows[0]!.cells).toEqual(["ok", "ClusterIP", "1 pod", "1/1 ready", ""])
+  expect(d.rows[1]!.cells).toEqual(["bad", "ClusterIP", "0 pods", "0/0 ready", "✖ selects no pod"])
+  expect(decorate("pods", table, it, "app")).toBe(table) // not every kind is decorated
+})
+
+test("the mark in the PROBLEMS cell decides the colour of the whole row", async () => {
+  const { problemSeverity } = await import("./model")
+  const table = { columns: ["NAME", "PROBLEMS"], rows: [] }
+  expect(problemSeverity(table, { name: "a", cells: ["a", "✖ selects no pod"] })).toBe("error")
+  expect(problemSeverity(table, { name: "a", cells: ["a", "▲ 1/3 ready"] })).toBe("warn")
+  expect(problemSeverity(table, { name: "a", cells: ["a", "· only worth knowing"] })).toBeUndefined()
+  expect(problemSeverity(table, { name: "a", cells: ["a", ""] })).toBeUndefined()
+  expect(problemSeverity({ columns: ["NAME"], rows: [] }, { name: "a", cells: ["a"] })).toBeUndefined()
+  const warn = homeTable(it, { users: 0, degraded: 2, level: "degraded" }, 5).rows[0]!.cells[2]
+  expect(warn).toBe("▲ 2") // degraded only: amber, not red
+})
+
+describe("events, said honestly", () => {
+  const NOW = new Date("2026-12-09T18:00:00Z")
+  const warn = (minutesAgo: number) => ({ kind: "Event", type: "Warning", reason: "Unhealthy", lastTimestamp: new Date(NOW.getTime() - minutesAgo * 60000).toISOString(), involvedObject: { kind: "Pod", name: "p" }, metadata: { namespace: "app" } })
+  const total = (n: number) => ({ events_total: Array.from({ length: n }, () => ({ metadata: { namespace: "app" } })) })
+  const world = (events: any[], n: number) => ({ ...groupItems(events), ...total(n) })
+
+  test("an old warning is history: it is counted and named, but it does not turn the page amber", () => {
+    const it = world([warn(38)], 57)
+    expect(eventSummary(it, NOW)).toMatchObject({ total: 57, warnings: 1, recent: 0 })
+    const row = nsHomeTable(it, false, NOW).rows.find((r) => r.name === "events")!
+    expect(row.cells[1]).toBe("57 events · 1 warning, the last 38 min ago (history, nothing is wrong now)")
+    expect(row.cells[2]).toBe("")
+  })
+  test("a recent warning is a problem, and says so", () => {
+    const it = world([warn(4), warn(40)], 20)
+    const row = nsHomeTable(it, false, NOW).rows.find((r) => r.name === "events")!
+    expect(row.cells[2]).toBe("▲ 1")
+    expect(row.cells[1]).toContain("2 warnings, the last 4 min ago")
+    expect(row.cells[1]).not.toContain("history")
+  })
+  test("the count on the category page is the number of events the list will show, not the number of warnings", () => {
+    const it = world([warn(38)], 57)
+    expect(categoryTable(it, "events", false, NOW).rows[0]!.cells).toEqual(["Events", "57", ""])
+  })
+  test("no warnings at all says so", () => {
+    expect(eventsSentence(eventSummary(world([], 12), NOW))).toBe("12 events · no warnings")
+  })
+})
+
+describe("the events list", () => {
+  test("a Warning row is amber so the one warning among fifty events is found, and the others are not", async () => {
+    const { rowColor, PAL } = await import("./model")
+    const table = { columns: ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"], rows: [] }
+    expect(rowColor(table, { name: "a", cells: ["37m", "Warning", "Unhealthy", "pod/x", "probe failed"] })).toEqual(PAL.darkOrange)
+    expect(rowColor(table, { name: "b", cells: ["5m", "Normal", "Pulled", "pod/x", "ok"] })).not.toEqual(PAL.darkOrange)
+  })
+  test("sorted by LAST SEEN the newest event comes first", async () => {
+    const { sortRows } = await import("./model")
+    const table = { columns: ["LAST SEEN", "TYPE"], rows: [{ name: "old", cells: ["45m", "Normal"] }, { name: "new", cells: ["20s", "Normal"] }, { name: "mid", cells: ["5m", "Normal"] }] }
+    expect(sortRows(table, { column: "LAST SEEN", desc: false }).map((r) => r.name)).toEqual(["new", "mid", "old"])
+  })
+})

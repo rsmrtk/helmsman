@@ -64,6 +64,7 @@ type Table struct {
 	readOnly       bool
 	noIcon         bool
 	fullGVR        bool
+	pane           *pane
 }
 
 // NewTable returns a new table view.

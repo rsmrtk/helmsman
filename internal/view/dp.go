@@ -38,14 +38,15 @@ func NewDeploy(gvr *client.GVR) ResourceViewer {
 		),
 	)
 	d.AddBindKeysFn(d.bindKeys)
-	d.GetTable().SetEnterFn(d.showPods)
+	d.GetTable().SetEnterFn(d.showReplicaSets)
 
 	return &d
 }
 
 func (d *Deploy) bindKeys(aa *ui.KeyActions) {
 	aa.Bulk(ui.KeyMap{
-		ui.KeyZ: ui.NewKeyAction("ReplicaSets", d.replicaSetsCmd, true),
+		ui.KeyZ:      ui.NewKeyAction("ReplicaSets", d.replicaSetsCmd, true),
+		ui.KeyShiftP: ui.NewKeyAction("Pods", d.podsCmd, true),
 	})
 }
 
@@ -73,6 +74,27 @@ func (d *Deploy) replicaSetsCmd(evt *tcell.EventKey) *tcell.EventKey {
 		return nil
 	}
 	showReplicasetsFromSelector(d.App(), dName, dp.Spec.Selector)
+	return nil
+}
+
+// showReplicaSets is the step down the hierarchy: a deployment owns replica sets, which own pods.
+// Going straight to pods hides which revision runs and a scaled-down deployment has no pods to show.
+func (d *Deploy) showReplicaSets(app *App, _ ui.Tabular, _ *client.GVR, fqn string) {
+	dp, err := d.getInstance(fqn)
+	if err != nil {
+		app.Flash().Err(err)
+		return
+	}
+
+	showReplicasetsFromSelector(app, fqn, dp.Spec.Selector)
+}
+
+func (d *Deploy) podsCmd(evt *tcell.EventKey) *tcell.EventKey {
+	fqn := d.GetTable().GetSelectedItem()
+	if fqn == "" {
+		return evt
+	}
+	d.showPods(d.App(), nil, nil, fqn)
 	return nil
 }
 

@@ -88,6 +88,7 @@ func (b *Browser) Init(ctx context.Context) error {
 		colorerFn = (&render.Table{}).ColorerFunc()
 	}
 	b.GetTable().SetColorerFn(colorerFn)
+	installInspector(b)
 
 	if e := b.Table.Init(ctx); e != nil {
 		return e

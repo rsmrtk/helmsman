@@ -4,6 +4,7 @@
 package render
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -81,14 +82,19 @@ func (d Deployment) defaultRow(raw *unstructured.Unstructured, r *model1.Row) er
 		strconv.Itoa(int(dp.Status.UpdatedReplicas)),
 		strconv.Itoa(int(dp.Status.AvailableReplicas)),
 		mapToStr(dp.Labels),
-		AsStatus(d.diagnose(dp.Status.Replicas, dp.Status.AvailableReplicas)),
+		AsStatus(d.diagnose(desired, dp.Status.Replicas, dp.Status.AvailableReplicas)),
 		ToAge(dp.GetCreationTimestamp()),
 	}
 
 	return nil
 }
 
-func (Deployment) diagnose(desired, avail int32) error {
+// diagnose flags a deployment that wants no replicas. Kubernetes treats 0/0 as healthy (it has exactly
+// what was asked), so nothing turns red and nothing is listed under pods: the outage is invisible.
+func (Deployment) diagnose(spec, desired, avail int32) error {
+	if spec == 0 {
+		return errors.New("scaled to 0: no pods run, so every caller of it fails")
+	}
 	if desired != avail {
 		return fmt.Errorf("desiring %d replicas got %d available", desired, avail)
 	}
