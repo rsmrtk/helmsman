@@ -1,7 +1,7 @@
 // Who sent what to an object, from the cluster's own audit log (EKS writes it to CloudWatch). Managed fields say who wrote a field and when; only the
 // audit log has what was sent. Pure here (the query, reading its answer, saying a row in words); app.tsx runs the query with the aws CLI.
 
-export type AuditRow = { time: string; who: string; verb: string; agent: string; uri: string; body: string }
+export type AuditRow = { time: string; who: string; verb: string; agent: string; uri: string; body: string; object?: string }
 
 // the Logs Insights query: real writes to this object (not the controllers' status updates, not dry runs)
 export function auditQuery(resource: string, name: string, namespace?: string): string {
@@ -11,6 +11,19 @@ export function auditQuery(resource: string, name: string, namespace?: string): 
     `| filter objectRef.resource = "${q(resource)}" and objectRef.name = "${q(name)}"${namespace ? ` and objectRef.namespace = "${q(namespace)}"` : ""}`,
     `| filter verb in ["create", "patch", "update", "delete"] and not ispresent(objectRef.subresource) and requestURI not like /dryRun=/`,
     "| sort @timestamp desc | limit 25",
+  ].join("\n")
+}
+
+// every write a person or a tool sent in the window, to the whole cluster or one namespace: not the controllers (system:*, eks:*), not status updates,
+// not dry runs. This is the "what happened to my cluster" feed.
+export function feedQuery(namespace?: string): string {
+  const q = (s: string) => s.replace(/[\\"]/g, "")
+  return [
+    "fields @timestamp, @message",
+    `| filter verb in ["create", "patch", "update", "delete"] and not ispresent(objectRef.subresource) and requestURI not like /dryRun=/`,
+    `| filter user.username not like /^system:/ and user.username not like /^eks:/ and user.username not like /^aws-node/`,
+    ...(namespace ? [`| filter objectRef.namespace = "${q(namespace)}"`] : []),
+    "| sort @timestamp desc | limit 60",
   ].join("\n")
 }
 
@@ -38,6 +51,7 @@ export function parseAuditRows(json: string): AuditRow[] {
       agent: event.userAgent ?? "",
       uri: event.requestURI ?? "",
       body: event.requestObject ? JSON.stringify(event.requestObject) : "",
+      object: event.objectRef?.resource ? `${event.objectRef.resource}/${event.objectRef.namespace ? event.objectRef.namespace + "/" : ""}${event.objectRef.name ?? ""}` : undefined,
     })
   }
   return rows
@@ -59,16 +73,16 @@ const stamp = (time: string) => {
   return Number.isNaN(t) ? time : new Date(t).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" })
 }
 
-export function auditReport(title: string, rows: AuditRow[], source: string): string[] {
+export function auditReport(title: string, rows: AuditRow[], source: string, what = "this object"): string[] {
   const out = [`AUDIT LOG  ${title}`, "", `  ${source}`, ""]
   if (!rows.length) {
-    out.push("  ● nothing wrote to this object in that window")
+    out.push(`  ● nothing wrote to ${what} in that window`)
     return out
   }
   out.push(`WRITES (${rows.length}), newest first`, "")
   for (const r of rows) {
     const mgr = manager(r.uri)
-    out.push(`  ${stamp(r.time)}   ${r.verb.padEnd(6)} ${shortAgent(r.agent)} · ${shortWho(r.who)}${mgr ? ` · manager ${mgr}` : ""}`)
+    out.push(`  ${stamp(r.time)}   ${r.verb.padEnd(6)} ${r.object ? r.object + "  " : ""}${shortAgent(r.agent)} · ${shortWho(r.who)}${mgr ? ` · manager ${mgr}` : ""}`)
     if (r.body) out.push(`      ${shortBody(r.body)}`)
   }
   return out

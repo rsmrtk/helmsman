@@ -1,10 +1,10 @@
 // The pages above the object lists: what is in a cluster, what is in a namespace, what is in a category. They are
 // built from the same index as the relations, so every count and every warning sign agrees with what the next page shows.
 
-import { originOfRef, problems, serviceBackends, type Items } from "./graph"
+import { originOfRef, podRefs, problems, serviceBackends, type Items } from "./graph"
 import { originLabel } from "./provenance"
 import { withIcon } from "./icons"
-import type { Table } from "./model"
+import type { Row, Table } from "./model"
 
 export type Category = { id: string; title: string; kinds: string[] }
 
@@ -138,7 +138,7 @@ export function clusterWideTable(it: Items, gateway: boolean): Table {
 // the kinds whose lists say who manages them (a release, or a hand), and which `o` opens the origin page for
 export const ORIGIN_KINDS = new Set(["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers", "roles", "rolebindings", "serviceaccounts", "persistentvolumeclaims", "clusterroles", "clusterrolebindings"])
 
-export const DECORATED = new Set(["deployments", "statefulsets", "daemonsets", "replicasets", "services", "ingresses", "jobs", "horizontalpodautoscalers", "persistentvolumeclaims", "endpointslices", "httproutes", "grpcroutes", "nodes", "resourcequotas", "roles", "rolebindings", "serviceaccounts", "clusterroles", "clusterrolebindings"])
+export const DECORATED = new Set(["deployments", "statefulsets", "daemonsets", "replicasets", "services", "ingresses", "jobs", "horizontalpodautoscalers", "persistentvolumeclaims", "endpointslices", "configmaps", "secrets", "httproutes", "grpcroutes", "nodes", "resourcequotas", "roles", "rolebindings", "serviceaccounts", "clusterroles", "clusterrolebindings"])
 
 export function decorate(kind: string, table: Table, it: Items, scopeNs: string | undefined): Table {
   if (!DECORATED.has(kind)) return table
@@ -148,6 +148,13 @@ export function decorate(kind: string, table: Table, it: Items, scopeNs: string 
   const origin = ORIGIN_KINDS.has(kind)
   if (svc) columns.push("SELECTS", "ENDPOINTS")
   if (origin) columns.push("ORIGIN")
+  // which pods read a config map or a secret: counted once over the pods, not once per row. Only pods are looked at, so "none" means no pod
+  // reads it now (a workload that is scaled to zero, or a job not yet run, may still name it).
+  const readers = kind === "configmaps" || kind === "secrets" ? new Map<string, number>() : undefined
+  if (readers) {
+    columns.push("READ BY")
+    for (const pod of it.pods ?? []) for (const name of podRefs(pod)[kind === "configmaps" ? "cms" : "secrets"]) readers.set(`${pod.metadata?.namespace}/${name}`, (readers.get(`${pod.metadata?.namespace}/${name}`) ?? 0) + 1)
+  }
   columns.push("PROBLEMS")
   return {
     columns,
@@ -161,6 +168,10 @@ export function decorate(kind: string, table: Table, it: Items, scopeNs: string 
       if (origin) {
         const og = originOfRef(it, kind, o?.metadata?.namespace ?? row.ns ?? scopeNs, row.name)
         cells.push(og ? originLabel(og) : "")
+      }
+      if (readers) {
+        const n = readers.get(`${o?.metadata?.namespace ?? row.ns ?? scopeNs}/${row.name}`) ?? 0
+        cells.push(n ? `${n} pod${n === 1 ? "" : "s"}` : "no pod")
       }
       const ps = o ? problems(it, kind, o).sort((a, b) => a.rank - b.rank) : []
       cells.push(ps.length ? `${RANK_MARK[ps[0]!.rank]} ${ps.map((p) => p.text).join("; ")}`.slice(0, 56) : "")
@@ -184,4 +195,41 @@ export function statsOf(it: Items, now = new Date()): Stats {
     namespaces: (it.namespaces ?? []).length,
     warnings: eventSummary(it, now).recent,
   }
+}
+
+// The clusters page: the glyph and name, where it runs, the cluster and user only when they differ from the name (a column that repeats the name says
+// nothing), the namespace it opens in, and which one is in use.
+export function contextsTable(list: { name: string; cluster: string; user: string; namespace: string; current: boolean }[], iconOf: (c: any) => string, placeOf: (c: any) => string, shorten: (v: string, n: number) => string): Table {
+  const differs = (v: string, name: string) => {
+    const short = v ? shorten(v, 44) : ""
+    return short && short !== name ? short : ""
+  }
+  return {
+    columns: ["NAME", "RUNS ON", "CLUSTER", "USER", "NAMESPACE", "IN USE"],
+    rows: [...list]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((c) => ({ name: c.name, cells: [`${iconOf(c)} ${c.name}`, placeOf(c), differs(c.cluster, c.name), differs(c.user, c.name), c.namespace ?? "", c.current ? "\u25cf in use" : ""] })),
+  }
+}
+
+// The events list with the same event once: fourteen identical "Back-off restarting failed container" lines say one thing, so they become one row
+// with a COUNT and the time of the latest. Nothing is hidden: a count above one is the number of lines it stands for. Without repeats the table is left alone.
+export function groupEvents(table: Table, ageOf: (age: string) => number): Table {
+  const at = (name: string) => table.columns.indexOf(name)
+  const [ns, seen, type, reason, object, message] = ["NAMESPACE", "LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"].map(at)
+  if ([seen, type, reason, object, message].some((i) => i! < 0)) return table
+  const groups = new Map<string, { row: Row; count: number }>()
+  for (const row of table.rows) {
+    const key = [ns! >= 0 ? row.cells[ns!] : "", row.cells[type!], row.cells[reason!], row.cells[object!], row.cells[message!]].join("\u0000")
+    const found = groups.get(key)
+    if (!found) groups.set(key, { row, count: 1 })
+    else {
+      found.count++
+      if (ageOf(row.cells[seen!] ?? "") < ageOf(found.row.cells[seen!] ?? "")) found.row = row // the latest one stands for the group
+    }
+  }
+  if (groups.size === table.rows.length) return table
+  const columns = [...table.columns.slice(0, seen! + 1), "COUNT", ...table.columns.slice(seen! + 1)]
+  const rows = [...groups.values()].map(({ row, count }) => ({ ...row, cells: [...row.cells.slice(0, seen! + 1), count > 1 ? `×${count}` : "", ...row.cells.slice(seen! + 1)] }))
+  return { columns, rows }
 }

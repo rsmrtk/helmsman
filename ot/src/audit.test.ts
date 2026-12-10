@@ -30,3 +30,18 @@ test("an empty window says nothing wrote, a broken answer is no rows, and the cl
   expect(eksOf(JSON.stringify({ users: [{ user: { exec: { args: ["--region", "eu-north-1", "eks", "get-token", "--cluster-name", "ticketrush-stage"] } } }] }))).toEqual({ cluster: "ticketrush-stage", region: "eu-north-1" })
   expect(eksOf("{}")).toEqual({})
 })
+
+test("the cluster feed asks for people's writes only, per namespace when asked, and names the object of each write", async () => {
+  const { feedQuery } = await import("./audit")
+  const q = feedQuery("ticketrush")
+  expect(q).toContain('objectRef.namespace = "ticketrush"')
+  expect(q).toContain("not like /^system:/")
+  expect(q).toContain("not ispresent(objectRef.subresource)")
+  expect(feedQuery()).not.toContain("objectRef.namespace")
+  expect(feedQuery('a"; drop')).toContain('objectRef.namespace = "a; drop"') // a quote cannot end the string
+  const message = JSON.stringify({ verb: "patch", user: { username: "arn:aws:sts::1:assumed-role/Admin/me" }, userAgent: "kubectl/v1.33.0 (darwin/arm64)", requestURI: "/x?fieldManager=kubectl-patch", objectRef: { resource: "deployments", namespace: "ticketrush", name: "checkout" } })
+  const rows = parseAuditRows(JSON.stringify({ results: [[{ field: "@timestamp", value: "2026-12-10 08:00:00.000" }, { field: "@message", value: message }]] }))
+  expect(rows[0]!.object).toBe("deployments/ticketrush/checkout")
+  expect(auditReport("cluster", rows, "src", "this cluster").join("\n")).toContain("deployments/ticketrush/checkout")
+  expect(auditReport("cluster", [], "src", "this cluster").join("\n")).toContain("nothing wrote to this cluster")
+})

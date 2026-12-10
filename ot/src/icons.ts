@@ -28,3 +28,15 @@ export function clusterIcon(cluster: string, server = ""): string {
   if (/kind-|minikube|docker-desktop|colima|orbstack|k3d|k3s|rancher-desktop|127\.0\.0\.1|localhost/.test(text)) return G(0xf108) // a laptop
   return G(0xf10fe) // the Kubernetes wheel
 }
+
+// where a cluster runs, in words, and whether that is a cloud or this machine
+export function clusterPlace(cluster: string, server = ""): { label: string; cloud: boolean } {
+  const text = `${cluster} ${server}`.toLowerCase()
+  if (/arn:aws|eks|amazonaws/.test(text)) return { label: "AWS EKS", cloud: true }
+  if (/gke_|googleapis|gcp/.test(text)) return { label: "Google GKE", cloud: true }
+  if (/aks|azmk8s|azure/.test(text)) return { label: "Azure AKS", cloud: true }
+  if (/orbstack/.test(text)) return { label: "OrbStack", cloud: false }
+  if (/kind-/.test(text)) return { label: "kind", cloud: false }
+  if (/minikube|docker-desktop|colima|k3d|k3s|rancher-desktop|127\.0\.0\.1|localhost/.test(text)) return { label: "this machine", cloud: false }
+  return { label: "cluster", cloud: true }
+}

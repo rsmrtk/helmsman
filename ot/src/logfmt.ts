@@ -61,3 +61,33 @@ export function levelOf(line: string): Level | undefined {
   if (!m) return /\b(level=error|\[error\]|ERROR:)/i.test(line) ? "ERROR" : undefined
   return m[1] === "FATAL" || m[1] === "ERROR" ? "ERROR" : m[1] === "WARN" || m[1] === "WARNING" ? "WARN" : "DEBUG"
 }
+
+export type Strip = "error" | "warn" | "ok"
+
+// The whole log squeezed into `width` cells, each the worst level among the lines it stands for, so where the trouble is shows at a glance.
+// It is a map of position in the log, not of time: a log line carries no clock the lines can be sorted by.
+export function levelStrip(lines: string[], width: number): Strip[] {
+  if (width <= 0) return []
+  const out: Strip[] = []
+  for (let cell = 0; cell < width; cell++) {
+    const from = Math.floor((cell * lines.length) / width)
+    const to = Math.max(from + 1, Math.floor(((cell + 1) * lines.length) / width))
+    let worst: Strip = "ok"
+    for (let i = from; i < to && i < lines.length; i++) {
+      const level = levelOf(lines[i]!)
+      if (level === "ERROR") {
+        worst = "error"
+        break
+      }
+      if (level === "WARN") worst = "warn"
+    }
+    out.push(worst)
+  }
+  return out
+}
+
+// the index of the next (or previous) line of a level, after (or before) `from`; undefined when there is none
+export function findLevel(lines: string[], from: number, direction: 1 | -1, level: "ERROR" | "WARN" = "ERROR"): number | undefined {
+  for (let i = from + direction; i >= 0 && i < lines.length; i += direction) if (levelOf(lines[i]!) === level) return i
+  return undefined
+}

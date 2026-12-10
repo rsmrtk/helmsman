@@ -140,3 +140,52 @@ test("the cards count what is well: nodes ready, pods running and ready (a finis
   expect(stats.deployments).toEqual({ ready: 1, total: 3 })
   expect(stats.namespaces).toBe(3)
 })
+
+test("the clusters table repeats nothing: cluster and user show only when they differ from the name, and the one in use is marked", async () => {
+  const { contextsTable } = await import("./pages")
+  const t = contextsTable(
+    [
+      { name: "b", cluster: "b", user: "b", namespace: "", current: false },
+      { name: "a", cluster: "arn:aws:eks:x/a", user: "a", namespace: "mlflow", current: true },
+    ],
+    () => "*",
+    () => "where",
+    (v) => v,
+  )
+  expect(t.rows.map((r) => r.name)).toEqual(["a", "b"])
+  expect(t.rows[0]!.cells).toEqual(["* a", "where", "arn:aws:eks:x/a", "", "mlflow", "● in use"])
+  expect(t.rows[1]!.cells.slice(2, 4)).toEqual(["", ""])
+})
+
+test("a cluster whose address shortens to its own name is not repeated in the clusters table", async () => {
+  const { contextsTable } = await import("./pages")
+  const t = contextsTable([{ name: "stage", cluster: "arn:aws:eks:x:1:cluster/stage", user: "arn:aws:eks:x:1:cluster/stage", namespace: "", current: false }], () => "*", () => "w", (v) => v.split("/").at(-1)!)
+  expect(t.rows[0]!.cells.slice(2, 4)).toEqual(["", ""])
+})
+
+test("identical events become one row with a count and the latest time, and a list without repeats is untouched", async () => {
+  const { groupEvents } = await import("./pages")
+  const age = (a: string) => parseInt(a, 10)
+  const columns = ["NAMESPACE", "LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"]
+  const row = (name: string, seen: string, message = "back-off") => ({ name, ns: "t", cells: ["t", seen, "Warning", "BackOff", "pod/a", message] })
+  const t = groupEvents({ columns, rows: [row("e1", "9"), row("e2", "2"), row("e3", "5"), row("e4", "3", "other")] }, age)
+  expect(t.columns).toEqual(["NAMESPACE", "LAST SEEN", "COUNT", "TYPE", "REASON", "OBJECT", "MESSAGE"])
+  expect(t.rows).toHaveLength(2)
+  expect(t.rows[0]!.cells.slice(1, 3)).toEqual(["2", "×3"]) // the latest of the three
+  expect(t.rows[1]!.cells[2]).toBe("")
+  const plain = { columns, rows: [row("e1", "1", "a"), row("e2", "2", "b")] }
+  expect(groupEvents(plain, age)).toBe(plain)
+  expect(groupEvents({ columns: ["NAME"], rows: [] }, age).columns).toEqual(["NAME"])
+})
+
+test("config maps and secrets say how many pods read them, counted over the pods once", async () => {
+  const { decorate } = await import("./pages")
+  const pod = (name: string, cm: string[], secret: string[]) => ({
+    metadata: { name, namespace: "t" },
+    spec: { containers: [{ name: "c", envFrom: [...cm.map((n) => ({ configMapRef: { name: n } })), ...secret.map((n) => ({ secretRef: { name: n } }))] }] },
+  })
+  const it = { pods: [pod("a", ["cfg"], ["db"]), pod("b", ["cfg"], [])], configmaps: [{ metadata: { name: "cfg", namespace: "t" } }, { metadata: { name: "lonely", namespace: "t" } }] } as any
+  const t = decorate("configmaps", { columns: ["NAME", "DATA"], rows: [{ name: "cfg", ns: "t", cells: ["cfg", "1"] }, { name: "lonely", ns: "t", cells: ["lonely", "1"] }] }, it, "t")
+  const at = t.columns.indexOf("READ BY")
+  expect(t.rows.map((r) => r.cells[at])).toEqual(["2 pods", "no pod"])
+})

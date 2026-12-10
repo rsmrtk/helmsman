@@ -23,3 +23,17 @@ test("text that is not a JSON log line passes through, with its container prefix
   expect(formatLogLine("{broken")).toBe("{broken")
   expect(formatLogLine(`[web] ${line({ level: "warn", msg: "slow query", ms: 900 })}`)).toBe("[web] WARN slow query ms=900")
 })
+
+test("the strip maps the whole log to a row of cells coloured by the worst level, and findLevel walks from one error to the next", async () => {
+  const { levelStrip, findLevel } = await import("./logfmt")
+  const log = ["12:00:00 INFO a", "12:00:01 INFO b", "12:00:02 WARN c", "12:00:03 INFO d", "12:00:04 ERROR e", "12:00:05 INFO f", "12:00:06 INFO g", "12:00:07 ERROR h"]
+  expect(levelStrip(log, 4)).toEqual(["ok", "warn", "error", "error"])
+  expect(levelStrip(log, 8).filter((c) => c === "error")).toHaveLength(2)
+  expect(levelStrip([], 5)).toEqual(["ok", "ok", "ok", "ok", "ok"])
+  expect(levelStrip(log, 0)).toEqual([])
+  expect(findLevel(log, -1, 1)).toBe(4)
+  expect(findLevel(log, 4, 1)).toBe(7)
+  expect(findLevel(log, 7, 1)).toBeUndefined()
+  expect(findLevel(log, 7, -1)).toBe(4)
+  expect(findLevel(log, 7, -1, "WARN")).toBe(2)
+})

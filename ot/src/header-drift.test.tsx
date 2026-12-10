@@ -26,3 +26,14 @@ test("with nothing drifted the header says nothing about it", async () => {
   expect(setup.captureCharFrame()).not.toContain("drifted")
   setup.renderer.destroy()
 })
+
+test("the header shows the cost estimate when there is one, and nothing when there is not", async () => {
+  const withCost = await testRender(() => headerLine({ ...base, width: 160, cost: "⏱ up 21 h, about $6.30 at your $0.30/h" }), { width: 160, height: 3 })
+  await withCost.renderOnce()
+  expect(withCost.captureCharFrame()).toContain("about $6.30 at your $0.30/h")
+  withCost.renderer.destroy()
+  const without = await testRender(() => headerLine({ ...base }), { width: 160, height: 3 })
+  await without.renderOnce()
+  expect(without.captureCharFrame()).not.toContain("at your")
+  without.renderer.destroy()
+})

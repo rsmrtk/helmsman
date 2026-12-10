@@ -263,10 +263,22 @@ click on that line, opens them in the editor. It is checked after every read of 
 syncs without leaving a copy goes to **Cannot compare** (a hand wrote it, and hm says it cannot tell whether it differs, and how to compare). **Not released yet**
 lists what a chart on disk would change: put the chart in `~/.config/hm/charts.yaml` (`- release: x`, `namespace: y`, `path: ~/charts/x`) and hm renders it
 with the values the release already has and compares it with what is deployed, read-only, with the command that releases it (hook jobs are not counted).
-`A` on a row asks the cluster's audit log (CloudWatch Logs Insights, the last 24 h) who sent what to that object, with the body of each change.
+`W` on a row asks the cluster's audit log (CloudWatch Logs Insights, the last 24 h) who sent what to that object, with the body of each change; `W` on the cluster page or a namespace page lists every write a person or a tool sent there (not the controllers').
 
 **Faster.** On a cluster that logs in with a plugin (EKS) the login runs once and its token (kept in memory, passed through stdin, never in a file) is used by every
 call, about three times faster; the secrets are read as names only; the managed-fields read happens every 30 s, not every refresh. `HM_NO_TOKEN_CACHE=1` turns the login cache off.
+
+**Every list has cards and a status dot.** Pods, nodes, namespaces and every other list open with four cards (how many, how many are well, how many need a look,
+and the restarts or the namespaces it spreads over), made from the same rule that colours the rows. A dot in front of each row says how it is, and CPU and memory
+shares (`%CPU/R`, `%MEM/R`) are drawn as short bars so a list is read by its lengths. The clusters page says where each cluster runs (kind, OrbStack, EKS) and
+repeats nothing. A namespace page has its own cards. The Secrets and ConfigMaps lists have a **READ BY** column (how many pods read each; "no pod" means no pod
+reads it now, a scaled-down workload may still name it). Identical events are one row with a COUNT.
+
+**More pages.** `h` on a deployment opens its rollout: how far it is, every revision with its image, what changed from the previous one and what Kubernetes says
+when it is stuck. In a log, a strip under the title maps where the errors are in the log (position, not time) and `n` / `N` jump between them. `W` on the cluster
+page or a namespace page lists every write a person or a tool sent there in the last 24 hours (not the controllers'), `W` on a row does the same for that object.
+For a cluster that costs money while it is up, put its hourly rate in `~/.config/hm/cost.yaml` (`ticketrush-stage: 0.30`) and the header shows how long the oldest
+node has run and about what that is: your rate times the hours, an estimate and not the bill.
 
 **The editor is live.** While it is open hm reads the cluster again every few seconds and the session follows it: a new change appears in the tree, an object you
 fix (in the editor or anywhere else) leaves its group by itself, open files that nobody edited are re-read, and the bar says `live HH:MM:SS`. A file with

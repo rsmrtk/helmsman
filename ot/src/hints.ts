@@ -16,7 +16,7 @@ export function hintsFor(view: { type: string; kind?: string; name?: string; log
   const more: Hint = { key: "?", desc: "all keys" }
   if (view.type === "text") {
     const text: Hint[] = [{ key: "↑↓", desc: "scroll" }, { key: "←→", desc: "sideways" }, { key: "g G", desc: "top, bottom" }, { key: "/", desc: "filter" }, { key: "c", desc: opts.selecting ? "copy selection" : "copy all" }, { key: "w", desc: "wrap" }]
-    if (view.logCtx) return [{ key: "[ ]", desc: "container" }, { key: "p", desc: "previous run" }, { key: "t", desc: "lines" }, { key: "r", desc: "raw json" }, { key: "C", desc: "containers" }, { key: "↑↓", desc: "scroll" }, { key: "/", desc: "filter" }, { key: "c", desc: opts.selecting ? "copy selection" : "copy all" }, back]
+    if (view.logCtx) return [{ key: "[ ]", desc: "container" }, { key: "p", desc: "previous run" }, { key: "t", desc: "lines" }, { key: "n N", desc: "next/prev error" }, { key: "r", desc: "raw json" }, { key: "C", desc: "containers" }, { key: "↑↓", desc: "scroll" }, { key: "/", desc: "filter" }, { key: "c", desc: opts.selecting ? "copy selection" : "copy all" }, back]
     if (view.name === "secretd") return [{ key: "Show", desc: "click to reveal a value, Hide to hide it" }, { key: "x", desc: "all values (from the list)" }, { key: "↑↓", desc: "scroll" }, back]
     if (view.name === "triage") return [{ key: "↑↓", desc: "pick a problem" }, { key: "enter", desc: "open it" }, { key: "l", desc: "logs" }, { key: "e", desc: "events" }, { key: "d", desc: "describe" }, { key: "m", desc: "worth knowing" }, back]
     return [...text, back]
@@ -26,11 +26,11 @@ export function hintsFor(view: { type: string; kind?: string; name?: string; log
   if (view.type !== "table") return [back, more]
   const kind = view.kind ?? ""
   if (kind === "contexts") return [{ key: "enter", desc: "use this cluster" }, { key: "/", desc: "filter" }, more]
-  if (SYNTHETIC.has(kind)) return [{ key: "enter", desc: "open" }, back, more]
+  if (SYNTHETIC.has(kind)) return [{ key: "enter", desc: "open" }, ...(kind === "home" || kind === "nshome" ? [{ key: "W", desc: "who wrote here (24 h)" }] : []), back, more]
   const rw = opts.readOnly ? " (:rw)" : ""
   const out: Hint[] = [{ key: "enter", desc: ENTER[kind] ?? "describe" }, { key: "space", desc: "relations" }]
-  if (["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers", "roles", "rolebindings", "serviceaccounts", "persistentvolumeclaims", "clusterroles", "clusterrolebindings"].includes(kind)) out.push({ key: "o", desc: "who changed it" }, { key: "A", desc: "audit log" })
-  if (kind === "deployments") out.push({ key: "s", desc: "scale" + rw }, { key: "r", desc: "restart" + rw }, { key: "u", desc: "undo" + rw }, { key: "l", desc: "logs" })
+  if (["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers", "roles", "rolebindings", "serviceaccounts", "persistentvolumeclaims", "clusterroles", "clusterrolebindings"].includes(kind)) out.push({ key: "o", desc: "who changed it" }, { key: "W", desc: "who wrote (audit log)" })
+  if (kind === "deployments") out.push({ key: "s", desc: "scale" + rw }, { key: "r", desc: "restart" + rw }, { key: "u", desc: "undo" + rw }, { key: "h", desc: "rollout" }, { key: "l", desc: "logs" })
   else if (kind === "statefulsets") out.push({ key: "s", desc: "scale" + rw }, { key: "r", desc: "restart" + rw })
   else if (kind === "daemonsets") out.push({ key: "r", desc: "restart" + rw })
   else if (kind === "services") out.push({ key: "t", desc: "traffic path" }, { key: "f", desc: "fix selector" + rw })

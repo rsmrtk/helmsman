@@ -35,19 +35,22 @@ import { openStore, type Incident, type Severity, type Status, type Store } from
 import { headerChip, incidentLines, incidentsLines, incidentId } from "./incident-view"
 import { captureBars, click, drag, release } from "./mouse"
 import { ALL, containersTable, mergeByTime, tagOf, type Tagged } from "./containers"
-import { formatLogLine, levelOf } from "./logfmt"
+import { findLevel, formatLogLine, levelOf, levelStrip } from "./logfmt"
 import { manifestObject, originOf, originReport, withoutClusterRbac, type Release } from "./provenance"
 import { changeFile, changeSet, GROUPS } from "./changeset"
 import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, EDIT_KINDS_CLUSTER, markSyncError, metaPath, pendingEntries, sessionDir, type Entry, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
 import { chartFingerprint, loadChartConfig, manifestObjects, pendingBetween, type Pending } from "./charts"
-import { auditQuery, auditReport, eksOf, parseAuditRows } from "./audit"
+import { auditQuery, feedQuery, auditReport, eksOf, parseAuditRows } from "./audit"
 import { cachedManifest, parseReleaseRows, parseReleaseTable, parseSecretNames, revisionsOf, type ReleaseRow } from "./helmcache"
 import { editorCommand, ensureNvimConfig, kittyBinary, NVIM_APPNAME, nvimAvailable } from "./nvimconfig"
 import { exportObject, restoredPaths, type FileInfo } from "./ws"
 import { groupItems, nodeSummary, pluralOf, primaryOf, ref, relations, scoped, trace, type Items, type Rel } from "./graph"
-import { categoryTable, CATEGORIES, clusterWideTable, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, statsOf, SYNTHETIC, titleOfKind, type Stats } from "./pages"
-import { CARD_ROWS, cardLines, cardsOf, cardWidth, type Tone as CardTone } from "./cards"
-import { clusterIcon } from "./icons"
+import { categoryTable, CATEGORIES, clusterWideTable, contextsTable, groupEvents, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, statsOf, SYNTHETIC, titleOfKind, type Stats } from "./pages"
+import { CARD_ROWS, cardLines, cardsOf, cardWidth, contextCards, listCards, namespaceCards, type Ctx, type Tone as CardTone } from "./cards"
+import { clusterIcon, clusterPlace } from "./icons"
+import { rolloutReport } from "./rollout"
+import { costChip, loadCostRates, upSince } from "./cost"
+import { BAR_CELLS, BAR_COLUMNS, BAR_WIDTH, barOf } from "./bars"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
 import { MARK, diffReport, diffWorkloads, driftReport, fetchOverview, fetchWorkloads, gpuReport, overviewReport, toneOf, warningsReport } from "./fleet"
@@ -86,7 +89,9 @@ import {
   knownCommands,
   isRightAligned,
   resolveKind,
+  ageSeconds,
   rowColor,
+  rowTone,
   problemSeverity,
   sortRows,
   suggest,
@@ -421,6 +426,7 @@ export function App(props: { start?: string } = {}) {
           setTable(clusterWideTable({ ...all, ...counts }, hasGateway()))
         } else {
           const here = scoped(all, v.ns)
+          setNsStats({ ns: v.ns ?? "", stats: statsOf(here) })
           setTable(v.kind === "nshome" ? nsHomeTable(here, hasGateway()) : categoryTable(here, v.cat ?? "", hasGateway()))
         }
         setLoadError(undefined)
@@ -430,16 +436,8 @@ export function App(props: { start?: string } = {}) {
         const list = await sdk.client.experimental.kube.contexts()
         if (key !== loadKey()) return
         if (!list.data) throw new Error(String((list.error as any)?.message ?? "could not read kubeconfig"))
-        setTable({
-          // Same page as helmsman: sorted by name, the active context marked `(*)` in the NAME cell.
-          columns: ["NAME", "CLUSTER", "AUTHINFO", "NAMESPACE"],
-          rows: [...list.data]
-            .sort((a, b) => a.name.localeCompare(b.name))
-            .map((item) => ({
-              name: item.name,
-              cells: [`${clusterIcon(item.cluster)} ${item.current ? `${item.name}(*)` : item.name}`, shortenValue(item.cluster, 40), shortenValue(item.user, 40), item.namespace],
-            })),
-        })
+        setCtxList(list.data)
+        setTable(contextsTable(list.data, (c) => clusterIcon(c.cluster), (c) => clusterPlace(c.cluster).label, shortenValue))
         // First visit: put the cursor on the cluster kubectl already uses.
         const current = list.data.find((item) => item.current)
         if (current && !v.selKey) patchView({ selKey: `/${current.name}` })
@@ -466,6 +464,7 @@ export function App(props: { start?: string } = {}) {
           next = { ...next, rows: next.rows.filter((row) => keep.has(CLUSTER_SCOPED.has(v.kind) ? row.name : `${row.ns ?? forNs}/${row.name}`)) }
         }
         if (all) next = decorate(v.kind, next, all, v.ns ?? (forNs === "all" ? undefined : forNs))
+        if (v.kind === "events") next = groupEvents(next, ageSeconds)
         // An `all` row first, so every namespace's pods are one Enter away.
         if (v.kind === "namespaces") next = { ...next, rows: [{ name: "all", cells: ["[all]", "", ""] }, ...next.rows] }
         const shown = applyColumns(next, viewFor(userViews, v.kind))
@@ -732,14 +731,40 @@ export function App(props: { start?: string } = {}) {
   // Data rows that fit between the frame's column header and its bottom edge.
   // Views without a column header (text, help) get that one line back.
   const onHome = () => view().type === "table" && (view() as { kind: string }).kind === "home"
-  const cardW = () => (onHome() ? cardWidth(inner(), cardsOf(stats(), badge(), drifted()).length, dimensions().height) : 0)
+  const onContexts = () => view().type === "table" && (view() as { kind: string }).kind === "contexts"
+  const [ctxList, setCtxList] = createSignal<Ctx[]>([])
+  // every other list of the table kind gets cards made from its own rows
+  const onList = () => {
+    const v = view()
+    return v.type === "table" && !!table() && !loadError() && !["home", "contexts"].includes((v as { kind: string }).kind)
+  }
+  const listPageCards = () => {
+    const full = table()!
+    const kind = (view() as { kind: string }).kind
+    // "[all]" is the row that means every namespace or node, not one of them
+    const t = { ...full, rows: full.rows.filter((row) => row.cells[0] !== "[all]") }
+    const tones = t.rows.map((row) => rowTone(t, row, kind) as CardTone)
+    const at = t.columns.indexOf("RESTARTS")
+    const restarts = at >= 0 ? t.rows.reduce((sum, row) => sum + (parseInt(row.cells[at] ?? "0", 10) || 0), 0) : undefined
+    const nsAt = t.columns.indexOf("NAMESPACE")
+    const namespaces = nsAt >= 0 ? new Set(t.rows.map((row) => row.cells[nsAt])).size : undefined
+    const noun = ["nshome", "category", "clusterwide"].includes(kind) ? "sections" : titleOfKind(kind).replace(/ \(all\)/i, "")
+    return listCards(noun, tones, restarts, namespaces)
+  }
+  // kept with its namespace, so the numbers of one namespace are never shown under the name of another while the next one loads
+  const [nsStats, setNsStats] = createSignal<{ ns: string; stats: Stats } | undefined>()
+  const onNsPage = () => view().type === "table" && ["nshome", "category"].includes((view() as { kind: string }).kind)
+  const pageCards = () => (onNsPage() ? namespaceCards((view() as { ns?: string }).ns ?? "", nsStats()?.ns === ((view() as { ns?: string }).ns ?? "") ? nsStats()!.stats : undefined) : onContexts() ? contextCards(ctxList(), (c) => clusterPlace(c.cluster)) : onList() ? listPageCards() : cardsOf(stats(), badge(), drifted()))
+  const cardW = () => (onHome() || onContexts() || onList() ? cardWidth(inner(), pageCards().length, dimensions().height) : 0)
+  const NAV_KINDS = new Set(["home", "contexts", "nshome", "category", "clusterwide", "namespaces"])
+  const dotColor = (tone: string) => (tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "drift" ? PAL.purple : PAL.slate)
   const cardColor = (tone: CardTone) => (tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "drift" ? PAL.purple : PAL.slate)
 
   // Six cards across the cluster page: a glyph, a caption, one number coloured by how well it is, and a few words. A card has an accent bar of its colour.
   const homeCards = (): JSX.Element => {
     const w = cardW()
     if (w <= 0) return <></>
-    const list = cardsOf(stats(), badge(), drifted())
+    const list = pageCards()
     const rows = [0, 1, 2].map((line) => (
       <text wrapMode="none" bg={PAL.panel}>
         <span>{"  "}</span>
@@ -762,7 +787,8 @@ export function App(props: { start?: string } = {}) {
   const bodyRows = () => {
     const v = view().type
     // the cards of the cluster page take their rows from the list under them
-    const base = dimensions().height - 12 - (cardW() > 0 ? CARD_ROWS : 0)
+    // a log keeps one row for the map of where its errors are
+    const base = dimensions().height - 12 - (cardW() > 0 ? CARD_ROWS : 0) - (isLog() ? 1 : 0)
     // a text page keeps one empty row under its scrollbar, so a press on the bar cannot land on the path below it
     return Math.max(1, v === "help" || v === "xray" || v === "pulse" ? base + 1 : base)
   }
@@ -1285,29 +1311,37 @@ export function App(props: { start?: string } = {}) {
   // validates and re-opens on error, so nothing is applied half-way.
   // Who sent what to an object: the cluster's audit log (EKS keeps it in CloudWatch), asked with Logs Insights for the last day. It is the one place that has
   // the body of a change, not only who wrote a field and when. A query takes a few seconds and scans a fraction of a cent of log.
-  const objectAudit = (kind: string, row: Row) => {
-    const forNs = rowNs(row)
-    openText("objaudit", `audit(${kind}/${forNs ? forNs + "/" : ""}${row.name})`, async () => {
+  // Runs a Logs Insights query on the cluster's audit log and says the answer in words; one place for the object's history and the cluster's feed.
+  const auditPage = (name: string, title: string, query: string, what: string) =>
+    openText(name, title, async () => {
       const ctx = cluster() || undefined
       const eks = eksOf(await kubectl(["config", "view", "--minify", "-o", "json"], ctx).catch(() => "{}"))
       const group = `/aws/eks/${eks.cluster ?? ctx ?? "cluster"}/cluster`
       const region = eks.region ? ["--region", eks.region] : []
       const now = Math.floor(Date.now() / 1000)
+      const label = title.replace(/^audit\(|\)$/g, "")
       try {
-        const id = (await aws(["logs", "start-query", ...region, "--log-group-name", group, "--start-time", String(now - 86400), "--end-time", String(now), "--query-string", auditQuery(kind, row.name, forNs), "--query", "queryId", "--output", "text"])).trim()
+        const id = (await aws(["logs", "start-query", ...region, "--log-group-name", group, "--start-time", String(now - 86400), "--end-time", String(now), "--query-string", query, "--query", "queryId", "--output", "text"])).trim()
         for (let i = 0; i < 30; i++) {
           const out = await aws(["logs", "get-query-results", ...region, "--query-id", id, "--output", "json"])
           const status = JSON.parse(out).status
-          if (status === "Complete") return toned(auditReport(`${kind}/${row.name}`, parseAuditRows(out), `CloudWatch Logs Insights, ${group}, the last 24 hours`)).join("\n")
+          if (status === "Complete") return toned(auditReport(label, parseAuditRows(out), `CloudWatch Logs Insights, ${group}, the last 24 hours`, what)).join("\n")
           if (status === "Failed" || status === "Cancelled" || status === "Timeout") throw new Error(`the query ${status.toLowerCase()}`)
           await new Promise((r) => setTimeout(r, 1500))
         }
         throw new Error("the query took longer than 45 s")
       } catch (error) {
-        return toned([`AUDIT LOG  ${kind}/${row.name}`, "", `  ✖ could not read ${group}: ${String((error as Error)?.message ?? error)}`, "", "  The audit log needs the aws CLI, access to CloudWatch Logs, and the cluster's audit logging turned on."]).join("\n")
+        return toned([`AUDIT LOG  ${label}`, "", `  ✖ could not read ${group}: ${String((error as Error)?.message ?? error)}`, "", "  The audit log needs the aws CLI, access to CloudWatch Logs, and the cluster's audit logging turned on."]).join("\n")
       }
     })
+
+  const objectAudit = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    auditPage("objaudit", `audit(${kind}/${forNs ? forNs + "/" : ""}${row.name})`, auditQuery(kind, row.name, forNs), "this object")
   }
+
+  // everything a person or a tool wrote to the cluster (or one namespace) in the last day
+  const clusterAudit = (forNs?: string) => auditPage("objaudit", `audit(${forNs ? "namespace " + forNs : "cluster"})`, feedQuery(forNs), forNs ? "this namespace" : "this cluster")
 
   // The editor: the manifests of the namespace as files (a tree on the left, tabs on top), every line marked by who wrote it. Nothing is
   // applied while it is open: after it closes hm shows what changed and asks, then replaces the objects (the resource version makes a change
@@ -1704,6 +1738,7 @@ export function App(props: { start?: string } = {}) {
   const gatewayKnown = new Map<string, boolean>() // per cluster: asked once, and not again when the cluster has none
   const [badge, setBadge] = createSignal<ReturnType<typeof triageCounts> | undefined>()
   const [drifted, setDrifted] = createSignal(0) // objects of a release whose value differs from its chart, for the header
+  const [upFrom, setUpSince] = createSignal<number | undefined>()
   const [stats, setStats] = createSignal<Stats | undefined>() // the numbers of the cards on the cluster page
   const [triageMore, setTriageMore] = createSignal(false) // the things only worth knowing, listed on the problems page when you ask
   let indexCache: { key: string; at: number; items: Items } | undefined
@@ -1783,6 +1818,7 @@ export function App(props: { start?: string } = {}) {
       indexCache = { key, at: Date.now(), items }
       setBadge(triageCounts(items)) // what is wrong is in the header of every page
       setStats(statsOf(items))
+      setUpSince(upSince(items.nodes ?? []))
       noteTransitions()
       return items
     })().finally(() => {
@@ -2304,6 +2340,17 @@ export function App(props: { start?: string } = {}) {
     })
   }
 
+  const rolloutScreen = (row: Row) => {
+    const forNs = rowNs(row)
+    openText("rollout", `rollout(${forNs ? forNs + "/" : ""}${row.name})`, async () => {
+      const ctx = cluster() || undefined
+      const dep = JSON.parse(await kubectl(["get", "deployment", row.name, ...(forNs ? ["-n", forNs] : []), "-o", "json"], ctx))
+      const all = JSON.parse(await kubectl(["get", "replicasets", ...(forNs ? ["-n", forNs] : []), "-o", "json"], ctx))
+      const sets = (all.items ?? []).filter((rs: any) => (rs.metadata?.ownerReferences ?? []).some((o: any) => o.uid === dep.metadata.uid))
+      return toned(rolloutReport(dep, sets)).join("\n")
+    })
+  }
+
   const dbScreen = () =>
     openText("db", "database", async () => {
       const dir = process.env.HM_CONFIG_DIR ?? path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config"), "hm")
@@ -2647,6 +2694,26 @@ export function App(props: { start?: string } = {}) {
     )
   }
 
+  const isLog = () => view().type === "text" && !!(view() as { logCtx?: unknown }).logCtx
+  // the log as a row of cells: red where an error is, amber for a warning, a low dash where it is quiet, and the counts, so trouble is seen before reading
+  const logStrip = (): JSX.Element => {
+    const all = lines()
+    const width = Math.max(10, Math.min(60, inner() - 56))
+    const cells = levelStrip(all, width)
+    const errors = all.filter((l) => levelOf(l) === "ERROR").length
+    const warns = all.filter((l) => levelOf(l) === "WARN").length
+    const note = `  ${errors} error${errors === 1 ? "" : "s"}, ${warns} warning${warns === 1 ? "" : "s"}   n and N jump between errors`
+    return sideLine(
+      <>
+        <span>{" "}</span>
+        {cells.map((c) => (
+          <span style={{ fg: c === "error" ? PAL.orangeRed : c === "warn" ? PAL.darkOrange : PAL.slate }}>{c === "ok" ? "\u2581" : "\u2587"}</span>
+        ))}
+        <span style={{ fg: errors ? PAL.orangeRed : PAL.slate }}>{pad(note, Math.max(0, inner() - width - 1))}</span>
+      </>,
+    )
+  }
+
   const textStart = () => Math.max(0, Math.min(scroll(), Math.max(0, lines().length - bodyRows())))
 
   const move = (delta: number) => {
@@ -2858,6 +2925,9 @@ export function App(props: { start?: string } = {}) {
     if (name === "end" || seq === "G") return jump("bottom")
     if (name === "return") return enter()
 
+    // the pages above the lists have no row to ask about, so W asks about the whole cluster or the namespace
+    if (v.type === "table" && seq === "W" && v.kind === "home") return clusterAudit()
+    if (v.type === "table" && seq === "W" && (v.kind === "nshome" || v.kind === "category") && v.ns) return clusterAudit(v.ns)
     if (v.type === "table" || v.type === "containers") {
       if (seq === "N") return toggleSort("NAME")
       if (seq === "A") return toggleSort("AGE")
@@ -2878,8 +2948,9 @@ export function App(props: { start?: string } = {}) {
       if (seq === "L" && row && v.kind === "pods") return void podLogs(row, true)
       if (seq === "x" && row && v.kind === "pods") return diagnose(row)
       if (seq === "u" && row && v.kind === "namespaces") return useNamespace(row.name)
+      if (seq === "h" && row && v.kind === "deployments") return rolloutScreen(row)
       if (seq === "o" && row && ORIGIN_KINDS.has(v.kind)) return originScreen(v.kind, row)
-      if (seq === "A" && row && ORIGIN_KINDS.has(v.kind)) return objectAudit(v.kind, row)
+      if (seq === "W" && row && ORIGIN_KINDS.has(v.kind)) return objectAudit(v.kind, row)
       if (seq === "o" && row && v.kind === "pods") {
         const at = table()?.columns.indexOf("NODE") ?? -1
         const nodeName = at >= 0 ? row.cells[at] : undefined
@@ -2921,6 +2992,12 @@ export function App(props: { start?: string } = {}) {
       if (seq === "p") return switchLogs({ previous: true })
       if (seq === "t") return switchLogs({ tail: true })
       if (seq === "C") return back() // the pod's containers: state, restarts, why
+      if (seq === "n" || seq === "N") {
+        const found = findLevel(lines(), textStart() + (seq === "n" ? 0 : 1), seq === "n" ? 1 : -1)
+        if (found === undefined) return say(seq === "n" ? "No more errors below" : "No more errors above")
+        setScroll(Math.max(0, found - 2))
+        return say(`Error on line ${found + 1}`)
+      }
       if (seq === "r") {
         setRawLogs((value) => !value)
         return say(rawLogs() ? "Raw lines" : "Structured lines read as text")
@@ -2984,6 +3061,8 @@ export function App(props: { start?: string } = {}) {
       version: i?.version ?? "",
       cpu: load()?.cpu,
       mem: load()?.mem,
+      // on the clusters page nothing is connected yet, so empty load bars would say nothing
+      subline: onContexts() ? "pick a cluster with Enter, and its load shows here" : undefined,
       numbers: favorites(),
       sort: view().type === "table" || view().type === "containers",
       app: VERSION,
@@ -2993,6 +3072,7 @@ export function App(props: { start?: string } = {}) {
       onTheme: () => setPicker("themes"),
       badge: badge(),
       drifted: drifted(),
+      cost: costChip(loadCostRates()[cluster() || i?.context || ""], upFrom()),
       onDrifted: () => void changesSession(),
     })
   }
@@ -3069,7 +3149,7 @@ export function App(props: { start?: string } = {}) {
     const widths = t.columns.map((column, index) => {
       const cells = rows().map((row) => (row.cells[index] ?? "").length)
       return Math.max(column.length + (column === marker ? 1 : 0), ...cells) + 2
-    })
+    }).map((w, index) => (BAR_COLUMNS.has(t.columns[index]!) ? Math.max(w, BAR_WIDTH) : w))
     const budget = inner() - 1
     let total = widths.reduce((a, b) => a + b, 0)
     // Too wide: drop the least useful columns whole (width 0) before squeezing any text.
@@ -3168,6 +3248,9 @@ export function App(props: { start?: string } = {}) {
     const severity = problemSeverity(t, row)
     const bg = active ? (severity === "error" ? PAL.orangeRed : severity === "warn" ? PAL.darkOrange : PAL.sky) : PAL.panel
     const used = widths.reduce((a, b) => a + b, 0)
+    // a lists of things (pods, jobs, nodes) says how each one is in its first cell, before any word: the colour of the row alone does not
+    const kind = view().type === "table" ? (view() as { kind: string }).kind : ""
+    const dot = view().type === "table" && !NAV_KINDS.has(kind) ? rowTone(t, row, kind) : undefined
     return (
       <text
         wrapMode="none"
@@ -3179,10 +3262,22 @@ export function App(props: { start?: string } = {}) {
           enter()
         })}
       >
-        <span> </span>
-        <span style={{ fg: color, bg, bold: active }}>
-          {" " + t.columns.map((column, c) => (widths[c] === 0 ? "" : isRightAligned(column) ? pad(row.cells[c] ?? "", widths[c]! - 1, true) + " " : pad(row.cells[c] ?? "", widths[c]!))).join("").slice(0, Math.max(0, inner() - 1)) + " ".repeat(Math.max(0, inner() - 1 - used))}
-        </span>
+        <span style={{ fg: dot ? dotColor(dot) : PAL.sky }}>{dot ? "\u25cf" : " "}</span>
+        <span style={{ fg: color, bg, bold: active }}>{" "}</span>
+        {t.columns.map((column, c) => {
+          const w = widths[c]!
+          if (w === 0) return null
+          const bar = BAR_COLUMNS.has(column) ? barOf(row.cells[c]) : undefined
+          if (!bar) return <span style={{ fg: color, bg, bold: active }}>{pad(row.cells[c] ?? "", w)}</span>
+          return (
+            <>
+              <span style={{ fg: active ? PAL.black : dotColor(bar.level), bg }}>{bar.fill}</span>
+              <span style={{ fg: active ? PAL.black : PAL.slate, bg }}>{bar.empty}</span>
+              <span style={{ fg: color, bg, bold: active }}>{pad(" " + bar.label, w - BAR_CELLS)}</span>
+            </>
+          )
+        })}
+        <span style={{ fg: color, bg, bold: active }}>{" ".repeat(Math.max(0, inner() - 1 - used))}</span>
         <span style={{ bg: PAL.panel }}> </span>
       </text>
     )
@@ -3303,7 +3398,7 @@ export function App(props: { start?: string } = {}) {
         )
       }
     }
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain", "triage", "trace", "node", "secret", "secretd", "db", "origin", "audit", "objaudit"].includes(v.name)) {
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain", "triage", "trace", "node", "secret", "secretd", "db", "origin", "rollout", "audit", "objaudit"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "muted" ? PAL.slate : tone === "head" ? PAL.aqua : PAL.sky
       // the line the cursor is on (triage): a bar in the colour of how bad it is, with dark text, like any selected row
@@ -3865,6 +3960,7 @@ export function App(props: { start?: string } = {}) {
           {padLines(bodyRows() - helpBody().length)}
         </Match>
         <Match when={view().type === "text"}>
+          {isLog() ? logStrip() : null}
           {textWindow().map((line, index) => textLine(line, index))}
           {padLines(bodyRows() - textWindow().length)}
         </Match>

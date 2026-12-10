@@ -82,7 +82,7 @@ const routeBackends = (route: any): { ns: string; name: string }[] =>
 const parentsOf = (route: any): { ns: string; name: string }[] => (route.spec?.parentRefs ?? []).map((p: any) => ({ ns: p.namespace ?? route.metadata.namespace, name: p.name }))
 
 // `required` leaves out references marked optional: a pod does not fail for those.
-const podRefs = (pod: any, required = false) => {
+export const podRefs = (pod: any, required = false) => {
   const cms = new Set<string>()
   const secrets = new Set<string>()
   const pvcs = new Set<string>()

@@ -191,27 +191,35 @@ export function problemSeverity(table: Table, row: Row): "error" | "warn" | unde
   return mark === "✖" ? "error" : mark === "▲" ? "warn" : undefined
 }
 
-export function rowColor(table: Table, row: Row, kind?: string): RGBA {
+export type RowTone = "ok" | "warn" | "error" | "drift" | "muted"
+
+// What a row says about itself, in one word: the colour and the page's cards both come from it.
+export function rowTone(table: Table, row: Row, kind?: string): RowTone {
   // an event of type Warning is amber in the events list: the one thing to find in fifty lines must not look like the other forty-nine
   const type = row.cells[table.columns.indexOf("TYPE")]
-  if (type === "Warning" && table.columns.includes("REASON")) return PAL.darkOrange
+  if (type === "Warning" && table.columns.includes("REASON")) return "warn"
   // a problem lights the whole row in the theme's colour for it, whatever else the row says
   const severity = problemSeverity(table, row)
-  if (severity) return severity === "error" ? PAL.orangeRed : PAL.darkOrange
+  if (severity) return severity
   const status = row.cells[table.columns.indexOf("STATUS")] ?? ""
   if (status) {
-    if (/terminating/i.test(status)) return PAL.purple
-    if (ERROR_STATUS.test(status)) return PAL.orangeRed
-    if (PENDING_STATUS.test(status)) return PAL.darkOrange
-    if (/(completed|succeeded)/i.test(status)) return PAL.slate
+    if (/terminating/i.test(status)) return "drift"
+    if (ERROR_STATUS.test(status)) return "error"
+    if (PENDING_STATUS.test(status)) return "warn"
+    if (/(completed|succeeded)/i.test(status)) return "muted"
   }
   const ready = row.cells[table.columns.indexOf("READY")] ?? ""
   // A scaled-down deployment is 0/0: Kubernetes calls that healthy and nothing in a plain table is red, yet nothing runs.
-  if (kind && isScaledToZero(kind, ready)) return PAL.orangeRed
+  if (kind && isScaledToZero(kind, ready)) return "error"
   const fraction = /^(\d+)\/(\d+)$/.exec(ready)
   // Running but not every container ready yet.
-  if (fraction && fraction[1] !== fraction[2]) return PAL.darkOrange
-  return PAL.sky
+  if (fraction && fraction[1] !== fraction[2]) return "warn"
+  return "ok"
+}
+
+export function rowColor(table: Table, row: Row, kind?: string): RGBA {
+  const tone = rowTone(table, row, kind)
+  return tone === "error" ? PAL.orangeRed : tone === "warn" ? PAL.darkOrange : tone === "drift" ? PAL.purple : tone === "muted" ? PAL.slate : PAL.sky
 }
 
 // Numbers read better flush right, as in helmsman: the digits of a column line up.
