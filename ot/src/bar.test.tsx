@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import { sideLine } from "./chrome"
-import { hold, drag, release } from "./mouse"
+import { hold, drag, release, ungrab } from "./mouse"
+import { afterEach } from "bun:test"
+afterEach(() => ungrab())
 
 test("a log line with a scrollbar keeps the bar in its own unselectable cells and the bar is held through a drag", async () => {
   const seen: number[] = []

@@ -47,6 +47,9 @@ export function captureBars(renderer: any) {
     return original(event)
   }
 }
+// for tests: a bar test must not leave the click guard on for the next test file
+export const ungrab = () => void (grabUntil = 0)
+
 export function release() {
   if (held) grabbed()
   held = undefined
