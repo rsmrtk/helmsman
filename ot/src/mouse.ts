@@ -49,6 +49,12 @@ export function captureBars(renderer: any) {
 }
 // for tests: a bar test must not leave the click guard on for the next test file
 export const ungrab = () => void (grabUntil = 0)
+// for tests: the click guards are module state, so a test that clicks must not leave them set for the next test file
+export const resetClicks = () => {
+  last = 0
+  grabUntil = 0
+  held = undefined
+}
 
 export function release() {
   if (held) grabbed()

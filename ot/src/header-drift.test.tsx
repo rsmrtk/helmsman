@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import { headerLine } from "./chrome"
+import { resetClicks } from "./mouse"
+
+beforeEach(() => resetClicks())
+afterEach(() => resetClicks())
 
 const base = { index: 1, width: 120, context: "stage", readOnly: false, app: "2.5.0", canGoBack: false, numbers: [], sort: false, onBack: () => {}, onExit: () => {}, onTheme: () => {} } as any
 

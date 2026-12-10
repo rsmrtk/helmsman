@@ -1,5 +1,7 @@
-import { expect, test } from "bun:test"
-import { click, once } from "./mouse"
+import { beforeEach, expect, test } from "bun:test"
+import { click, once, resetClicks } from "./mouse"
+
+beforeEach(() => resetClicks()) // another test file may have clicked a moment ago
 
 test("a click runs once even when the release is delivered twice", async () => {
   let n = 0
