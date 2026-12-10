@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import init from "../nvim/init.lua" with { type: "text" }
+import scheme from "../nvim/rsmrtk.lua" with { type: "text" }
 
 export const NVIM_APPNAME = "hm-nvim"
 export const nvimAvailable = () => Boolean((globalThis as any).Bun?.which("nvim"))
@@ -18,6 +19,13 @@ export function ensureNvimConfig(home = homedir()): string {
     current = readFileSync(file, "utf8")
   } catch {}
   if (current !== init) writeFileSync(file, init)
+  mkdirSync(join(dir, "colors"), { recursive: true })
+  const colors = join(dir, "colors", "rsmrtk.lua")
+  let colorsNow = ""
+  try {
+    colorsNow = readFileSync(colors, "utf8")
+  } catch {}
+  if (colorsNow !== scheme) writeFileSync(colors, scheme)
   const user = join(dir, "user.lua")
   try {
     readFileSync(user)

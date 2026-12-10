@@ -1793,33 +1793,45 @@ export function App(props: { start?: string } = {}) {
     const run = (async () => {
       // who wrote each object people change is slow to move and the heaviest thing read (every object with its managed fields): it is read again at most every 30 s
       const reuse = trackedRaw && trackedRaw.key === key && Date.now() - trackedRaw.at < TRACKED_EVERY_MS ? trackedRaw.items : undefined
-      const [core, small, events, gateway, eventNames, tracked, rows, secretNames] = await Promise.all([
+      // The slowest read (every editable object with its managed fields, ~3 s) is not waited for: the pages above the lists need only
+      // the rest. It lands a moment later and fills in who wrote each object; until then the last known answer stands.
+      const trackedRead = reuse ? Promise.resolve(reuse) : read(TRACKED, ["-A", "--show-managed-fields"]).then(withoutClusterRbac).catch(() => [] as any[])
+      const [core, small, events, gateway, eventNames, rows, secretNames] = await Promise.all([
         Promise.all(CORE_GROUPS.map((g) => read(g))),
         read(SMALL_WIDE, []).catch(() => [] as any[]),
         read("events", ["-A", "--field-selector", "type=Warning"]).catch(() => [] as any[]),
         gatewayKnown.get(key) === false ? Promise.resolve(undefined) : read(GATEWAY_API).catch(() => undefined),
         // only how many events each namespace has (its list shows them all); the warnings are read in full above
         kubectl(["get", "events", "-A", "--no-headers", "-o", "custom-columns=NS:.metadata.namespace"], ctx).catch(() => ""),
-        reuse ? Promise.resolve(reuse) : read(TRACKED, ["-A", "--show-managed-fields"]).then(withoutClusterRbac).catch(() => [] as any[]),
         // one secret per release revision, labelled with release, revision and status: what is deployed, without calling helm. The server-side table is
         // asked for, so the secrets' contents (a whole packed release each) stay in the cluster.
         kubectl(["get", "secrets", "-A", "-l", "owner=helm", "-L", "name,version,status", "--no-headers"], ctx).then(parseReleaseTable, () => undefined),
         // the secrets themselves are only names to the index: the table, not the objects, so no secret value is read at all
         kubectl(["get", "secrets", "-A", "--no-headers"], ctx).then(parseSecretNames, () => [] as any[]),
       ])
-      if (!reuse) trackedRaw = { key, at: Date.now(), items: tracked }
       if (rows) helmRows = { key, at: Date.now(), rows }
-      if (!reuse) void updateDrift(key)
       gatewayKnown.set(key, gateway !== undefined)
       setHasGateway(gateway !== undefined)
       const items = groupItems([...core.flat(), ...small, ...secretNames, ...(gateway ?? []), ...events])
-      items.origins = tracked.map((o: any) => ({ okind: pluralOf(o.kind), metadata: { name: o.metadata?.name, namespace: o.metadata?.namespace }, origin: originOf(o) }))
+      const originsOf = (tracked: any[]) => tracked.map((o: any) => ({ okind: pluralOf(o.kind), metadata: { name: o.metadata?.name, namespace: o.metadata?.namespace }, origin: originOf(o) }))
+      items.origins = reuse ? originsOf(reuse) : indexCache?.key === key ? (indexCache.items.origins ?? []) : []
       items.events_total = eventNames.split("\n").map((l) => l.trim()).filter(Boolean).map((ns) => ({ metadata: { namespace: ns } }))
       indexCache = { key, at: Date.now(), items }
       setBadge(triageCounts(items)) // what is wrong is in the header of every page
       setStats(statsOf(items))
       setUpSince(upSince(items.nodes ?? []))
       noteTransitions()
+      if (!reuse) {
+        void trackedRead.then((tracked) => {
+          trackedRaw = { key, at: Date.now(), items: tracked }
+          void updateDrift(key)
+          if (tracked.length || !items.origins) items.origins = originsOf(tracked)
+          if (indexCache?.items === items) {
+            setBadge(triageCounts(items))
+            setStats(statsOf(items))
+          }
+        })
+      }
       return items
     })().finally(() => {
       if (indexBusy?.run === run) indexBusy = undefined

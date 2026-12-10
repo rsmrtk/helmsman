@@ -12,6 +12,7 @@ test("the editor's config is written under its own name, hm's file is renewed, t
     const dir = ensureNvimConfig(home)
     expect(dir).toBe(join(home, ".config", "hm-nvim"))
     expect(readFileSync(join(dir, "init.lua"), "utf8")).toContain("HM_WS")
+    expect(readFileSync(join(dir, "colors", "rsmrtk.lua"), "utf8")).toContain("rsmrtk")
     writeFileSync(join(dir, "init.lua"), "-- stale")
     writeFileSync(join(dir, "user.lua"), "-- mine")
     ensureNvimConfig(home)

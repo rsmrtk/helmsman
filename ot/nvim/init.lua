@@ -3,6 +3,7 @@
 -- and every line marked by who wrote it (green: a release, orange: a hand). :wq saves; hm then shows what changed and asks before it applies.
 
 vim.g.mapleader = " "
+vim.g.hm_editor = true -- the rsmrtk scheme must not clear the Hm* groups below
 local o = vim.opt
 o.number = true
 o.signcolumn = "yes"
@@ -30,12 +31,12 @@ if ws and ws ~= "" then vim.cmd.cd(vim.fn.fnameescape(ws)) end -- the tree is ro
 vim.api.nvim_set_hl(0, "HmHand", { fg = "#ff9e64", bold = true })
 vim.api.nvim_set_hl(0, "HmHandText", { fg = "#ff9e64", italic = true })
 vim.api.nvim_set_hl(0, "HmHandLine", { bg = "#33271a" })
-vim.api.nvim_set_hl(0, "HmRelease", { fg = "#9ece6a" })
+vim.api.nvim_set_hl(0, "HmRelease", { fg = "#7fd88f" })
 -- the groups of the Changes session: what the top folders of the tree are called and coloured
-vim.api.nvim_set_hl(0, "HmDrifted", { fg = "#bb9af7", bold = true })
-vim.api.nvim_set_hl(0, "HmHands", { fg = "#f7768e", bold = true })
-vim.api.nvim_set_hl(0, "HmHelm", { fg = "#7aa2f7", bold = true })
-vim.api.nvim_set_hl(0, "HmUnverified", { fg = "#9aa5ce", bold = true })
+vim.api.nvim_set_hl(0, "HmDrifted", { fg = "#c792ea", bold = true })
+vim.api.nvim_set_hl(0, "HmHands", { fg = "#e5738a", bold = true })
+vim.api.nvim_set_hl(0, "HmHelm", { fg = "#92b3f4", bold = true })
+vim.api.nvim_set_hl(0, "HmUnverified", { fg = "#828bb8", bold = true })
 vim.api.nvim_set_hl(0, "HmPending", { fg = "#e0af68", bold = true })
 local ns = vim.api.nvim_create_namespace("hm-blame")
 
@@ -154,9 +155,8 @@ if not vim.env.HM_NO_PLUGINS then
   end
   if (vim.uv or vim.loop).fs_stat(lazypath) then
     vim.opt.rtp:prepend(lazypath)
+    pcall(vim.cmd.colorscheme, "rsmrtk") -- before the plugins, so what they derive from the scheme is already its colours
     require("lazy").setup({
-      { "folke/tokyonight.nvim", lazy = false, priority = 1000, opts = { style = "night", styles = { comments = { italic = true }, keywords = { italic = false } } },
-        config = function(_, opts) require("tokyonight").setup(opts) vim.cmd.colorscheme("tokyonight-night") end },
       -- messages and the command line as quiet popups, not a bar that jumps at the bottom
       { "rcarriga/nvim-notify", lazy = false, opts = { stages = "fade", timeout = 2500, render = "compact", top_down = false } },
       {
@@ -258,12 +258,12 @@ if not vim.env.HM_NO_PLUGINS then
             return rel and meta.files[rel]
           end
           return {
-            options = { theme = "tokyonight", globalstatus = true, section_separators = { left = "\u{e0b0}", right = "\u{e0b2}" }, component_separators = "" },
+            options = { theme = "auto", globalstatus = true, section_separators = { left = "\u{e0b0}", right = "\u{e0b2}" }, component_separators = "" },
             sections = {
               lualine_a = { { "mode", icon = "\u{e7a2}" } },
               lualine_b = { function() local i = info() return i and ("\u{f1b3} " .. i.kind .. "/" .. i.name) or vim.fn.expand("%:t") end },
               lualine_c = {
-                { function() local i = info() return i and i.release and ("\u{f013} helm " .. i.release) or "" end, color = { fg = "#7aa2f7" } },
+                { function() local i = info() return i and i.release and ("\u{f013} helm " .. i.release) or "" end, color = { fg = "#92b3f4" } },
                 { function()
                   local i = info()
                   if not i then return "" end
@@ -278,7 +278,7 @@ if not vim.env.HM_NO_PLUGINS then
                   local n = #(meta.stale or {})
                   if n > 0 then return ("\u{f071} %d changed in the cluster"):format(n) end
                   return "\u{f111} live " .. os.date("%H:%M:%S", math.floor((meta.syncedAt or 0) / 1000))
-                end, color = function() return { fg = (meta and (meta.error or #(meta.stale or {}) > 0)) and "#e0af68" or "#9ece6a" } end },
+                end, color = function() return { fg = (meta and (meta.error or #(meta.stale or {}) > 0)) and "#e0af68" or "#7fd88f" } end },
                 { "diagnostics", symbols = { error = "\u{f057} ", warn = "\u{f071} " } }, "filetype",
               },
               lualine_y = { "progress" },
@@ -287,7 +287,7 @@ if not vim.env.HM_NO_PLUGINS then
           }
         end,
       },
-    }, { install = { colorscheme = { "tokyonight-night" } }, checker = { enabled = false }, change_detection = { notify = false } })
+    }, { install = { colorscheme = { "rsmrtk" } }, checker = { enabled = false }, change_detection = { notify = false } })
     vim.api.nvim_create_autocmd("VimEnter", {
       once = true,
       callback = function()
@@ -316,7 +316,7 @@ end
 
 -- ---- side panels, like an IDE's: CHANGES (what a hand changed), OUTLINE (the structure of the file), REVISIONS (the release's history) ----------------
 
-vim.api.nvim_set_hl(0, "HmPanelTitle", { fg = "#7aa2f7", bold = true })
+vim.api.nvim_set_hl(0, "HmPanelTitle", { fg = "#92b3f4", bold = true })
 
 local panels = {}
 local changes_fill, revisions_fill -- defined once what they need exists (below)
@@ -404,7 +404,7 @@ vim.api.nvim_create_user_command("HmPanels", open_panels, {})
 
 local base = vim.env.HM_BASE
 local ins = vim.api.nvim_create_namespace("hm-inline")
-vim.api.nvim_set_hl(0, "HmOldLine", { bg = "#3b1f2a", fg = "#f7768e" })
+vim.api.nvim_set_hl(0, "HmOldLine", { bg = "#3b1f2a", fg = "#e5738a" })
 vim.api.nvim_set_hl(0, "HmNewLine", { bg = "#1d3326" })
 local shown = true
 local hunks = {} -- buffer -> the hunks last drawn, for the revert keys
@@ -424,11 +424,11 @@ local function baseline_lines(rel)
   return lines
 end
 
-vim.api.nvim_set_hl(0, "HmButton", { bg = "#7aa2f7", fg = "#1a1b26", bold = true })
-vim.api.nvim_set_hl(0, "HmSumTitle", { fg = "#7aa2f7", bold = true })
-vim.api.nvim_set_hl(0, "HmSumText", { fg = "#c0caf5" })
-vim.api.nvim_set_hl(0, "HmSumWas", { fg = "#f7768e", bold = true })
-vim.api.nvim_set_hl(0, "HmSumNow", { fg = "#9ece6a", bold = true })
+vim.api.nvim_set_hl(0, "HmButton", { bg = "#92b3f4", fg = "#04060a", bold = true })
+vim.api.nvim_set_hl(0, "HmSumTitle", { fg = "#92b3f4", bold = true })
+vim.api.nvim_set_hl(0, "HmSumText", { fg = "#eeeeee" })
+vim.api.nvim_set_hl(0, "HmSumWas", { fg = "#e5738a", bold = true })
+vim.api.nvim_set_hl(0, "HmSumNow", { fg = "#7fd88f", bold = true })
 
 local function when(t)
   if not t then return "" end
@@ -656,9 +656,9 @@ vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter", "TextChanged", "InsertL
 -- Compared with the file as hm last wrote it (what the cluster had when you opened it, renewed while you have not touched it): green bar, a line
 -- you added; blue bar, a line you changed; a red mark, lines you removed. The bars go when you put the lines back, and never mean anything else.
 
-vim.api.nvim_set_hl(0, "HmGitAdd", { fg = "#9ece6a", bold = true })
-vim.api.nvim_set_hl(0, "HmGitMod", { fg = "#7aa2f7", bold = true })
-vim.api.nvim_set_hl(0, "HmGitDel", { fg = "#f7768e", bold = true })
+vim.api.nvim_set_hl(0, "HmGitAdd", { fg = "#7fd88f", bold = true })
+vim.api.nvim_set_hl(0, "HmGitMod", { fg = "#92b3f4", bold = true })
+vim.api.nvim_set_hl(0, "HmGitDel", { fg = "#e5738a", bold = true })
 local gitns = vim.api.nvim_create_namespace("hm-git")
 local session_hunks = {} -- buffer -> { { sa, ca, sb, cb, kind } }
 
