@@ -3,6 +3,7 @@
 
 import { originOfRef, problems, serviceBackends, type Items } from "./graph"
 import { originLabel } from "./provenance"
+import { withIcon } from "./icons"
 import type { Table } from "./model"
 
 export type Category = { id: string; title: string; kinds: string[] }
@@ -93,7 +94,7 @@ export function nsHomeTable(it: Items, gateway: boolean, now = new Date()): Tabl
         .filter(([, n]) => n > 0)
         .map(([k, n]) => `${n} ${titleOfKind(k).toLowerCase().replace(" (all)", "")}`)
         .join(" · ")
-      return { name: c.id, cells: [c.title, summary || "empty", c.id === "events" ? (ev.recent ? `${RANK_MARK[2]} ${ev.recent}` : "") : problemCell(it, kinds)] }
+      return { name: c.id, cells: [withIcon(c.id, c.title), summary || "empty", c.id === "events" ? (ev.recent ? `${RANK_MARK[2]} ${ev.recent}` : "") : problemCell(it, kinds)] }
     }),
   }
 }
@@ -105,33 +106,31 @@ export function categoryTable(it: Items, id: string, gateway: boolean, now = new
     columns: ["NAME", "COUNT", "PROBLEMS"],
     rows: kinds.map((k) => {
       const ev = eventSummary(it, now)
-      return { name: k, cells: [titleOfKind(k), k === "events" ? String(ev.total) : String(count(it, k)), k === "events" ? (ev.recent ? `${RANK_MARK[2]} ${ev.recent}` : "") : problemCell(it, [k])] }
+      return { name: k, cells: [withIcon(k, titleOfKind(k)), k === "events" ? String(ev.total) : String(count(it, k)), k === "events" ? (ev.recent ? `${RANK_MARK[2]} ${ev.recent}` : "") : problemCell(it, [k])] }
     }),
   }
 }
 
-export function homeTable(it: Items, problems: { users: number; degraded: number; cleared?: number; level?: "broken" | "degraded" | "recovering" | "healthy"; clearFor?: number } | undefined, namespaces: number): Table {
+export function homeTable(it: Items, problems: { users: number; degraded: number; cleared?: number; level?: "broken" | "degraded" | "recovering" | "healthy"; clearFor?: number } | undefined, namespaces: number, drifted = 0): Table {
   const total = problems ? problems.users + problems.degraded : 0
   const mark = problems?.users ? RANK_MARK[1] : RANK_MARK[2]
   return {
     columns: ["NAME", "WHAT IS IN IT", "PROBLEMS"],
     rows: [
-      { name: "problems", cells: ["Problems now", problems === undefined ? "reading the cluster..." : problems.level === "recovering" ? `↻ recovering: no problem for ${Math.round((problems.clearFor ?? 0) / 1000)}s, confirming it stays gone: Enter opens the list` : total ? `${problems.users ? "✖ BROKEN" : "▲ DEGRADED"}: ${problems.users} users feel, ${problems.degraded} degraded: Enter opens the list` : "● healthy: nothing is failing", total ? `${mark} ${total}` : problems?.level === "recovering" ? `${RANK_MARK[2]} ↻` : ""] },
-      { name: "changes", cells: ["Changes", "opens in the editor what changed: drifted from a release, by hand, by a release", driftedCount(it) ? `${RANK_MARK[3]} ${driftedCount(it)}` : ""] },
-      { name: "namespaces", cells: ["Namespaces", namespaces < 0 ? "reading the cluster..." : plural(namespaces, "namespace", "namespaces"), ""] },
-      { name: "nodes", cells: ["Nodes", namespaces < 0 ? "reading the cluster..." : plural(count(it, "nodes"), "node", "nodes"), problemCell(it, ["nodes"])] },
-      { name: "database", cells: ["Database", "connections, open transactions, who waits for whom, and which pod each client is", ""] },
-      { name: "clusterwide", cells: ["Cluster-wide", "volumes, storage classes, ingress classes, roles, webhooks, CRDs", ""] },
+      { name: "problems", cells: [withIcon("problems", "Problems now"), problems === undefined ? "reading the cluster..." : problems.level === "recovering" ? `↻ recovering: no problem for ${Math.round((problems.clearFor ?? 0) / 1000)}s, confirming it stays gone: Enter opens the list` : total ? `${problems.users ? "✖ BROKEN" : "▲ DEGRADED"}: ${problems.users} users feel, ${problems.degraded} degraded: Enter opens the list` : "● healthy: nothing is failing", total ? `${mark} ${total}` : problems?.level === "recovering" ? `${RANK_MARK[2]} ↻` : ""] },
+      { name: "changes", cells: [withIcon("changes", "Changes"), "opens in the editor what changed: drifted from a release, by hand, by a release", drifted ? `${RANK_MARK[3]} ${drifted}` : ""] }, // the same count as the card: values compared with the charts
+      { name: "namespaces", cells: [withIcon("namespaces", "Namespaces"), namespaces < 0 ? "reading the cluster..." : plural(namespaces, "namespace", "namespaces"), ""] },
+      { name: "nodes", cells: [withIcon("nodes", "Nodes"), namespaces < 0 ? "reading the cluster..." : plural(count(it, "nodes"), "node", "nodes"), problemCell(it, ["nodes"])] },
+      { name: "database", cells: [withIcon("database", "Database"), "connections, open transactions, who waits for whom, and which pod each client is", ""] },
+      { name: "clusterwide", cells: [withIcon("clusterwide", "Cluster-wide"), "volumes, storage classes, ingress classes, roles, webhooks, CRDs", ""] },
     ],
   }
 }
 
-const driftedCount = (it: Items) => (it.origins ?? []).filter((t: any) => t.origin?.source === "release+hand").length
-
 export function clusterWideTable(it: Items, gateway: boolean): Table {
   return {
     columns: ["NAME", "COUNT", "PROBLEMS"],
-    rows: CLUSTER_WIDE.filter((k) => gateway || !GATEWAY_KINDS.has(k)).map((k) => ({ name: k, cells: [titleOfKind(k), String(count(it, k)), problemCell(it, [k])] })),
+    rows: CLUSTER_WIDE.filter((k) => gateway || !GATEWAY_KINDS.has(k)).map((k) => ({ name: k, cells: [withIcon(k, titleOfKind(k)), String(count(it, k)), problemCell(it, [k])] })),
   }
 }
 
@@ -167,5 +166,22 @@ export function decorate(kind: string, table: Table, it: Items, scopeNs: string 
       cells.push(ps.length ? `${RANK_MARK[ps[0]!.rank]} ${ps.map((p) => p.text).join("; ")}`.slice(0, 56) : "")
       return { ...row, cells }
     }),
+  }
+}
+
+// The numbers of the cards on the cluster page: what is there and how much of it is well, from the objects the index already read.
+export type Stats = { nodes: { ready: number; total: number }; pods: { ready: number; total: number }; deployments: { ready: number; total: number }; namespaces: number; warnings: number }
+
+export function statsOf(it: Items, now = new Date()): Stats {
+  const nodes = it.nodes ?? []
+  const pods = (it.pods ?? []).filter((p) => p.status?.phase !== "Succeeded" && !p.metadata?.deletionTimestamp) // a finished job's pod is not a pod that should be running
+  const deployments = it.deployments ?? []
+  const isReady = (o: any) => (o.status?.conditions ?? []).some((c: any) => c.type === "Ready" && c.status === "True")
+  return {
+    nodes: { ready: nodes.filter(isReady).length, total: nodes.length },
+    pods: { ready: pods.filter((p) => p.status?.phase === "Running" && isReady(p)).length, total: pods.length },
+    deployments: { ready: deployments.filter((d) => (d.spec?.replicas ?? 1) > 0 && (d.status?.readyReplicas ?? 0) >= (d.spec?.replicas ?? 1)).length, total: deployments.length },
+    namespaces: (it.namespaces ?? []).length,
+    warnings: eventSummary(it, now).recent,
   }
 }

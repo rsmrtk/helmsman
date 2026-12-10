@@ -74,3 +74,17 @@ test("a group with nothing left in it leaves the tree", () => {
   syncSession(session, [], [], place)
   expect(existsSync(join(dir, "G"))).toBe(false)
 })
+
+import { origDir } from "./editws"
+test("every file is also kept as hm wrote it, for the editor's margin: renewed when the cluster moves under an untouched file, never under an edited one", () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "hm-orig-")), "s")
+  const session = writeSession(dir, "ctx", "all", [cm("a", "one"), cm("b", "one")], [], place)
+  const orig = (f: string) => readFileSync(join(origDir(dir), `G/configmap/${f}.yaml`), "utf8")
+  expect(orig("a")).toBe(readFileSync(join(dir, "G/configmap/a.yaml"), "utf8"))
+  writeFileSync(join(dir, "G/configmap/b.yaml"), readFileSync(join(dir, "G/configmap/b.yaml"), "utf8").replace("k: one", "k: mine"))
+  syncSession(session, [cm("a", "two"), cm("b", "two")], [], place)
+  expect(orig("a")).toContain("k: two") // untouched: follows the cluster
+  expect(orig("b")).toContain("k: one") // edited: still what you started from
+  syncSession(session, [], [], place)
+  expect(existsSync(join(origDir(dir), "G/configmap/a.yaml"))).toBe(false) // gone with its file
+})

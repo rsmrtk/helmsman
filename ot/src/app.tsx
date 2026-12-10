@@ -38,12 +38,14 @@ import { ALL, containersTable, mergeByTime, tagOf, type Tagged } from "./contain
 import { formatLogLine, levelOf } from "./logfmt"
 import { manifestObject, originOf, originReport, type Release } from "./provenance"
 import { changeFile, changeSet, GROUPS } from "./changeset"
-import { baseDir, changedFiles, diffText, EDIT_KINDS, markSyncError, metaPath, sessionDir, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
+import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, markSyncError, metaPath, sessionDir, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
 import { cachedManifest, parseReleaseRows, revisionsOf, type ReleaseRow } from "./helmcache"
 import { editorCommand, ensureNvimConfig, kittyBinary, NVIM_APPNAME, nvimAvailable } from "./nvimconfig"
 import { exportObject, type FileInfo } from "./ws"
 import { groupItems, nodeSummary, pluralOf, primaryOf, ref, relations, scoped, trace, type Items, type Rel } from "./graph"
-import { categoryTable, CATEGORIES, clusterWideTable, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, SYNTHETIC, titleOfKind } from "./pages"
+import { categoryTable, CATEGORIES, clusterWideTable, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, statsOf, SYNTHETIC, titleOfKind, type Stats } from "./pages"
+import { CARD_ROWS, cardLines, cardsOf, cardWidth, type Tone as CardTone } from "./cards"
+import { clusterIcon } from "./icons"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
 import { providerOf, type Provider } from "./cloud-data"
 import { MARK, diffReport, diffWorkloads, driftReport, fetchOverview, fetchWorkloads, gpuReport, overviewReport, toneOf, warningsReport } from "./fleet"
@@ -410,7 +412,7 @@ export function App(props: { start?: string } = {}) {
         const all = await loadIndex()
         if (key !== loadKey()) return
         if (v.kind === "home") {
-          setTable(homeTable(all, triageCounts(all), (all.namespaces ?? []).length))
+          setTable(homeTable(all, triageCounts(all), (all.namespaces ?? []).length, drifted()))
         } else if (v.kind === "clusterwide") {
           const counts = await loadWideCounts()
           if (key !== loadKey()) return
@@ -433,7 +435,7 @@ export function App(props: { start?: string } = {}) {
             .sort((a, b) => a.name.localeCompare(b.name))
             .map((item) => ({
               name: item.name,
-              cells: [item.current ? `${item.name}(*)` : item.name, shortenValue(item.cluster, 40), shortenValue(item.user, 40), item.namespace],
+              cells: [`${clusterIcon(item.cluster)} ${item.current ? `${item.name}(*)` : item.name}`, shortenValue(item.cluster, 40), shortenValue(item.user, 40), item.namespace],
             })),
         })
         // First visit: put the cursor on the cluster kubectl already uses.
@@ -727,9 +729,38 @@ export function App(props: { start?: string } = {}) {
 
   // Data rows that fit between the frame's column header and its bottom edge.
   // Views without a column header (text, help) get that one line back.
+  const onHome = () => view().type === "table" && (view() as { kind: string }).kind === "home"
+  const cardW = () => (onHome() ? cardWidth(inner(), cardsOf(stats(), badge(), drifted()).length, dimensions().height) : 0)
+  const cardColor = (tone: CardTone) => (tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "drift" ? PAL.purple : PAL.slate)
+
+  // Six cards across the cluster page: a glyph, a caption, one number coloured by how well it is, and a few words. A card has an accent bar of its colour.
+  const homeCards = (): JSX.Element => {
+    const w = cardW()
+    if (w <= 0) return <></>
+    const list = cardsOf(stats(), badge(), drifted())
+    const rows = [0, 1, 2].map((line) => (
+      <text wrapMode="none" bg={PAL.panel}>
+        <span>{"  "}</span>
+        {list.map((card) => (
+          <>
+            <span style={{ fg: cardColor(card.tone) }}>{"\u258c "}</span>
+            <span style={{ fg: line === 1 ? cardColor(card.tone) : line === 0 ? PAL.slate : PAL.slate, bold: line === 1 }}>{cardLines(card, w)[line as 0 | 1 | 2] + " "}</span>
+          </>
+        ))}
+      </text>
+    ))
+    return (
+      <>
+        {rows}
+        <text wrapMode="none" bg={PAL.panel}>{" "}</text>
+      </>
+    )
+  }
+
   const bodyRows = () => {
     const v = view().type
-    const base = dimensions().height - 12
+    // the cards of the cluster page take their rows from the list under them
+    const base = dimensions().height - 12 - (cardW() > 0 ? CARD_ROWS : 0)
     // a text page keeps one empty row under its scrollbar, so a press on the bar cannot land on the path below it
     return Math.max(1, v === "help" || v === "xray" || v === "pulse" ? base + 1 : base)
   }
@@ -1366,7 +1397,7 @@ export function App(props: { start?: string } = {}) {
           const first = setTimeout(tick, 700) // what it opened with may be minutes old: bring it up to date at once
           const poll = setInterval(tick, 5000)
           try {
-            const code = await runInteractive({ renderer, command: run.command, args: run.args, env: { NVIM_APPNAME, HM_WS: what.dir, HM_META: metaPath(what.dir), HM_BASE: baseDir(what.dir) } })
+            const code = await runInteractive({ renderer, command: run.command, args: run.args, env: { NVIM_APPNAME, HM_WS: what.dir, HM_META: metaPath(what.dir), HM_BASE: baseDir(what.dir), HM_ORIG: origDir(what.dir) } })
             return { ok: code === 0, error: code === 0 ? undefined : `nvim exited with code ${code}` }
           } finally {
             clearTimeout(first)
@@ -1568,6 +1599,7 @@ export function App(props: { start?: string } = {}) {
   const gatewayKnown = new Map<string, boolean>() // per cluster: asked once, and not again when the cluster has none
   const [badge, setBadge] = createSignal<ReturnType<typeof triageCounts> | undefined>()
   const [drifted, setDrifted] = createSignal(0) // objects of a release whose value differs from its chart, for the header
+  const [stats, setStats] = createSignal<Stats | undefined>() // the numbers of the cards on the cluster page
   const [triageMore, setTriageMore] = createSignal(false) // the things only worth knowing, listed on the problems page when you ask
   let indexCache: { key: string; at: number; items: Items } | undefined
   let indexBusy: { key: string; run: Promise<Items> } | undefined
@@ -1640,6 +1672,7 @@ export function App(props: { start?: string } = {}) {
       items.events_total = eventNames.split("\n").map((l) => l.trim()).filter(Boolean).map((ns) => ({ metadata: { namespace: ns } }))
       indexCache = { key, at: Date.now(), items }
       setBadge(triageCounts(items)) // what is wrong is in the header of every page
+      setStats(statsOf(items))
       noteTransitions()
       return items
     })().finally(() => {
@@ -3744,6 +3777,7 @@ export function App(props: { start?: string } = {}) {
           {errorPanel()}
         </Match>
         <Match when={true}>
+          {homeCards()}
           {columnHeader()}
           {visibleRows().map((row, index) => rowLine(row, index + top()))}
           {padLines(bodyRows() - visibleRows().length)}

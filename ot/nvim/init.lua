@@ -81,16 +81,13 @@ local function mark(buf)
     return
   end
   local count = vim.api.nvim_buf_line_count(buf)
+  -- who wrote a line is shown by the line's own colour and a note at its end, not in the margin: the margin is for what you change here
   for _, m in ipairs(info.marks or {}) do
-    if m.line <= count then
-      if m.kind == "hand" then
-        vim.api.nvim_buf_set_extmark(buf, ns, m.line - 1, 0, {
-          sign_text = "▎", sign_hl_group = "HmHand", line_hl_group = "HmHandLine",
-          virt_text = { { "   ✎ " .. (m.created and "created by " or "changed by hand: ") .. m.who .. " " .. hhmm(m.time) .. (m.chart and ("   chart: " .. m.chart) or ""), "HmHandText" } }, virt_text_pos = "eol",
-        })
-      else
-        vim.api.nvim_buf_set_extmark(buf, ns, m.line - 1, 0, { sign_text = "▎", sign_hl_group = "HmRelease" })
-      end
+    if m.line <= count and m.kind == "hand" then
+      vim.api.nvim_buf_set_extmark(buf, ns, m.line - 1, 0, {
+        line_hl_group = "HmHandLine",
+        virt_text = { { "   \u{270e} " .. (m.created and "created by " or "changed by hand: ") .. m.who .. " " .. hhmm(m.time) .. (m.chart and ("   chart: " .. m.chart) or ""), "HmHandText" } }, virt_text_pos = "eol",
+      })
     end
   end
   -- how many blocks still differ: counted live, so after SPACE r or the button the bar says so
@@ -111,7 +108,10 @@ local function mark(buf)
   end
   -- short: the window is not wide. The source of "was" is written under the first line of the file.
   local button = (info.baseline and not gone) and "%#HmButton#%@v:lua.HmRestore@ \u{f0e2} Restore to release %X%*  " or ""
-  if vim.api.nvim_get_current_buf() == buf then vim.wo.winbar = ("%s%%#Title#%s/%s%%*  %s"):format(button, info.kind, info.name, state) end
+  local edits = ""
+  local e = vim.b[buf].hm_session
+  if e and (e[1] + e[2] + e[3]) > 0 then edits = ("  %%#HmGitAdd#+%d %%#HmGitMod#~%d %%#HmGitDel#-%d%%* edited here"):format(e[1], e[2], e[3]) end
+  if vim.api.nvim_get_current_buf() == buf then vim.wo.winbar = ("%s%%#Title#%s/%s%%*  %s%s"):format(button, info.kind, info.name, state, edits) end
 end
 
 vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, { callback = function(a) mark(a.buf) end })
@@ -503,6 +503,16 @@ local function summary(buf, info, list, old, new)
   pcall(vim.api.nvim_buf_set_extmark, buf, ins, 0, 0, { virt_lines = out, virt_lines_above = false })
 end
 
+local orig_dir = vim.env.HM_ORIG
+local function orig_lines(rel)
+  local f = orig_dir and io.open(orig_dir .. "/" .. rel, "r")
+  if not f then return nil end
+  local lines = vim.split(f:read("*a"), "\n", { plain = true })
+  f:close()
+  if lines[#lines] == "" then table.remove(lines) end
+  return lines
+end
+
 local function inline(buf)
   vim.api.nvim_buf_clear_namespace(buf, ins, 0, -1)
   hunks[buf] = nil
@@ -512,7 +522,10 @@ local function inline(buf)
   local old = info.baseline and baseline_lines(rel) or nil
   local list = old and vim.diff(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices", algorithm = "patience" }) or nil
   vim.b[buf].hm_hunks = list and #list or nil
-  summary(buf, info, list, old, new)
+  -- the words under the first line describe the cluster against the release (the file as hm wrote it), so your own edits do not rewrite them
+  local cluster = orig_lines(rel) or new
+  local clusterlist = old and vim.diff(table.concat(old, "\n") .. "\n", table.concat(cluster, "\n") .. "\n", { result_type = "indices", algorithm = "patience" }) or nil
+  summary(buf, info, clusterlist, old, cluster)
   pcall(mark, buf)
   if not shown or not old then return end
   hunks[buf] = {}
@@ -578,6 +591,8 @@ revisions_fill = function()
   return lines, {}
 end
 
+local gitmarks -- the margin of your own edits, defined further down
+
 local function revert(all)
   local buf = vim.api.nvim_get_current_buf()
   local list = hunks[buf]
@@ -598,6 +613,7 @@ local function revert(all)
     vim.api.nvim_buf_set_lines(buf, start, start + h.cb, false, back)
   end
   inline(buf)
+  if gitmarks then gitmarks(buf) end
   mark(buf)
 end
 
@@ -609,6 +625,226 @@ local function toggle_before()
 end
 
 vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter", "TextChanged", "InsertLeave" }, { callback = function(a) inline(a.buf) end })
+
+-- ---- the margin: what you changed in this session, as in an IDE's git margin -------------------------------------------------------------------
+-- Compared with the file as hm last wrote it (what the cluster had when you opened it, renewed while you have not touched it): green bar, a line
+-- you added; blue bar, a line you changed; a red mark, lines you removed. The bars go when you put the lines back, and never mean anything else.
+
+vim.api.nvim_set_hl(0, "HmGitAdd", { fg = "#9ece6a", bold = true })
+vim.api.nvim_set_hl(0, "HmGitMod", { fg = "#7aa2f7", bold = true })
+vim.api.nvim_set_hl(0, "HmGitDel", { fg = "#f7768e", bold = true })
+local gitns = vim.api.nvim_create_namespace("hm-git")
+local session_hunks = {} -- buffer -> { { sa, ca, sb, cb, kind } }
+
+
+gitmarks = function(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then return end
+  vim.api.nvim_buf_clear_namespace(buf, gitns, 0, -1)
+  session_hunks[buf] = nil
+  vim.b[buf].hm_session = nil
+  local info, rel = info_of(buf)
+  if not info then return end
+  local old = orig_lines(rel)
+  if not old then return end
+  local new = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local list = vim.diff(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices", algorithm = "patience" })
+  local add, mod, del = 0, 0, 0
+  session_hunks[buf] = {}
+  for _, h in ipairs(list) do
+    local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+    local kind = ca == 0 and "add" or (cb == 0 and "del" or "mod")
+    table.insert(session_hunks[buf], { sa = sa, ca = ca, sb = sb, cb = cb, kind = kind })
+    if kind == "del" then
+      del = del + ca
+      pcall(vim.api.nvim_buf_set_extmark, buf, gitns, math.max(sb, 1) - 1, 0, { sign_text = "\u{2582}", sign_hl_group = "HmGitDel", priority = 100 })
+    else
+      if kind == "add" then add = add + cb else mod = mod + cb end
+      for r = sb, sb + cb - 1 do
+        pcall(vim.api.nvim_buf_set_extmark, buf, gitns, r - 1, 0, { sign_text = "\u{258d}", sign_hl_group = kind == "add" and "HmGitAdd" or "HmGitMod", priority = 100 })
+      end
+    end
+  end
+  if #list > 0 then vim.b[buf].hm_session = { add, mod, del } end
+  pcall(mark, buf) -- the bar above the file counts them
+end
+
+vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter", "TextChanged", "TextChangedI", "InsertLeave" }, { callback = function(a) gitmarks(a.buf) end })
+
+local function session_hunk_at(buf, line)
+  for _, h in ipairs(session_hunks[buf] or {}) do
+    if h.kind == "del" then
+      if line == math.max(h.sb, 1) then return h end
+    elseif line >= h.sb and line <= h.sb + h.cb - 1 then
+      return h
+    end
+  end
+end
+
+-- put your own edit back to what the file was
+local function undo_session_hunk(buf, h)
+  local _, rel = info_of(buf)
+  local old = orig_lines(rel) or {}
+  local back = {}
+  for i = h.sa, h.sa + h.ca - 1 do back[#back + 1] = old[i] end
+  local start = h.cb > 0 and h.sb - 1 or h.sb
+  vim.api.nvim_buf_set_lines(buf, start, start + h.cb, false, back)
+  gitmarks(buf)
+end
+
+-- ---- click on a bar: what this line is ----------------------------------------------------------------------------------------------------
+-- The bars in the left margin say who wrote a line: green, the release itself (so the line is what the release deployed); orange, a hand.
+-- A click on one opens a small window that says it in words: who wrote the field, when, and for a changed one what it was and what it is, with r to put it back.
+
+local function line_story(buf, line)
+  local info, rel = info_of(buf)
+  if not info then return nil end
+  local mark
+  for _, m in ipairs(info.marks or {}) do if m.line == line then mark = m break end end
+  local hunk
+  for _, h in ipairs(hunks[buf] or {}) do
+    if line >= h.sb and line <= math.max(h.sb + h.cb - 1, h.sb) then hunk = h break end
+  end
+  local text = vim.api.nvim_buf_get_lines(buf, line - 1, line, false)[1] or ""
+  local field = vim.trim(text):gsub("^%- ", "")
+  local out, styles = { " line " .. line .. "   " .. field, "" }, {}
+  local function add(s, style) out[#out + 1] = s if style then styles[#out] = style end end
+  -- what you changed here comes first: it is what the bar in the margin means
+  local mine = session_hunk_at(buf, line)
+  if mine then
+    local old = orig_lines(rel) or {}
+    local was, now = {}, {}
+    for i = mine.sa, mine.sa + mine.ca - 1 do was[#was + 1] = vim.trim(old[i] or "") end
+    for i = mine.sb, mine.sb + mine.cb - 1 do now[#now + 1] = vim.trim(vim.api.nvim_buf_get_lines(buf, i - 1, i, false)[1] or "") end
+    add(({ add = "You added this", mod = "You changed this", del = "You removed this" })[mine.kind] .. " (not applied yet)", "HmSumTitle")
+    add("")
+    add("  was   " .. (#was > 0 and table.concat(was, " / ") or "(not there)"), "HmSumWas")
+    add("  now   " .. (#now > 0 and table.concat(now, " / ") or "(removed)"), "HmSumNow")
+    add("")
+    add("  was = the file as it was when you opened it (or when the cluster last changed it).", "Comment")
+    add("  r  puts it back      q  closes      Leave the editor with q to see the diff and apply it.", "Comment")
+    return out, styles, "session", mine
+  end
+  if hunk then
+    local old = baseline_lines(rel) or {}
+    local was = {}
+    for i = hunk.sa, hunk.sa + hunk.ca - 1 do was[#was + 1] = vim.trim(old[i] or "") end
+    local now = {}
+    for i = hunk.sb, hunk.sb + hunk.cb - 1 do now[#now + 1] = vim.trim(vim.api.nvim_buf_get_lines(buf, i - 1, i, false)[1] or "") end
+    add(mark and ("Changed by hand: " .. mark.who .. ", " .. when(mark.time)) or "Differs from what it should be", "HmSumTitle")
+    add("")
+    add("  was   " .. (#was > 0 and table.concat(was, " / ") or "(not there)"), "HmSumWas")
+    add("  now   " .. (#now > 0 and table.concat(now, " / ") or "(removed)"), "HmSumNow")
+    add("")
+    add("  \"was\" comes from " .. (info.baseline and info.baseline.label or "the data"), "Comment")
+    add("  r  puts it back to what it was      q  closes", "Comment")
+    return out, styles, "drift"
+  end
+  if mark and mark.created then
+    add("Written when the object was created", "HmSumTitle")
+    add("")
+    add("  by " .. mark.who .. ", " .. when(mark.time))
+    add("  Before that this object did not exist, so there is nothing earlier to compare with.", "Comment")
+  elseif mark and mark.kind == "hand" then
+    add("Written by hand: " .. mark.who .. ", " .. when(mark.time), "HmSumTitle")
+    add("")
+    add("  The value is the same as the one the release (or the last apply) has,", "Comment")
+    add("  so nothing differs: it was written by hand, but it changes nothing.", "Comment")
+  elseif mark then
+    add("Written by the release" .. (info.release and (": " .. info.release) or ""), "HmSumTitle")
+    add("")
+    add("  by " .. mark.who .. ", " .. when(mark.time))
+    add("  This line is what the release deployed. A green bar is NOT a change waiting to be", "Comment")
+    add("  released: it only says the release wrote this field. Nothing differs from it.", "Comment")
+  else
+    add("Nobody's record on this line", "HmSumTitle")
+    add("")
+    add("  Set by the cluster itself (defaults and controllers), or part of a block.", "Comment")
+  end
+  return out, styles, nil
+end
+
+local function show_line_story(buf, line)
+  local out, styles, revertible, mine = line_story(buf, line)
+  if not out then return end
+  -- the buttons, as the last line: Rollback (when there is something to put back) and Close
+  local gap, b1, b2 = "  ", " \u{27f2} Rollback ", " \u{2715} Close "
+  local row = ""
+  local ranges = {}
+  local col = vim.fn.strdisplaywidth(gap)
+  row = gap
+  if revertible then
+    ranges.rollback = { col + 1, col + vim.fn.strdisplaywidth(b1) }
+    row = row .. b1 .. gap
+    col = col + vim.fn.strdisplaywidth(b1) + vim.fn.strdisplaywidth(gap)
+  end
+  ranges.close = { col + 1, col + vim.fn.strdisplaywidth(b2) }
+  row = row .. b2
+  out[#out + 1] = ""
+  out[#out + 1] = row
+  local fbuf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, out)
+  vim.bo[fbuf].modifiable = false
+  for i, style in pairs(styles) do vim.api.nvim_buf_add_highlight(fbuf, -1, style, i - 1, 0, -1) end
+  vim.api.nvim_buf_add_highlight(fbuf, -1, "Title", 0, 0, -1)
+  local last = #out - 1
+  local byte = #gap
+  if revertible then
+    vim.api.nvim_buf_add_highlight(fbuf, -1, "HmButton", last, byte, byte + #b1)
+    byte = byte + #b1 + #gap
+  end
+  vim.api.nvim_buf_add_highlight(fbuf, -1, "HmSumText", last, byte, byte + #b2)
+  vim.api.nvim_buf_add_highlight(fbuf, -1, "CursorLine", last, byte, byte + #b2)
+  local width = 24
+  for _, l in ipairs(out) do width = math.max(width, vim.fn.strdisplaywidth(l) + 2) end
+  vim.cmd("stopinsert") -- a click while typing leaves insert mode: the popup is about what is already there
+  local win = vim.api.nvim_open_win(fbuf, true, {
+    relative = "cursor", row = 1, col = 4, width = math.min(width, 96), height = #out, style = "minimal", border = "rounded", title = " what this line is ", title_pos = "left",
+  })
+  local function close() if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end end
+  local function rollback()
+    close()
+    if revertible == "session" and mine then
+      undo_session_hunk(buf, mine)
+    else
+      vim.api.nvim_win_set_cursor(0, { line, 0 })
+      revert(false)
+    end
+  end
+  vim.keymap.set("n", "q", close, { buffer = fbuf })
+  vim.keymap.set("n", "<Esc>", close, { buffer = fbuf })
+  -- a click on a button does what it says; a click elsewhere in the popup does nothing
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if pos.winid ~= win then return close() end
+    if pos.line == #out then
+      if revertible and pos.wincol >= ranges.rollback[1] and pos.wincol <= ranges.rollback[2] then return rollback() end
+      if pos.wincol >= ranges.close[1] and pos.wincol <= ranges.close[2] then return close() end
+    end
+  end, { buffer = fbuf })
+  if revertible then vim.keymap.set("n", "r", rollback, { buffer = fbuf }) end
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { buffer = fbuf, once = true, callback = close })
+end
+
+-- a click in the margin (the bars, the numbers) opens it, also while you type; anywhere else the mouse does what it always did
+local function margin_click()
+  local pos = vim.fn.getmousepos()
+  local win = pos.winid
+  if win and win > 0 and vim.api.nvim_win_is_valid(win) then
+    local buf = vim.api.nvim_win_get_buf(win)
+    local textoff = vim.fn.getwininfo(win)[1].textoff
+    if info_of(buf) and vim.bo[buf].buftype == "" and pos.line > 0 and pos.wincol <= textoff then
+      vim.schedule(function()
+        pcall(vim.api.nvim_set_current_win, win)
+        pcall(vim.api.nvim_win_set_cursor, win, { pos.line, 0 })
+        show_line_story(buf, pos.line)
+      end)
+      return ""
+    end
+  end
+  return "<LeftMouse>"
+end
+vim.keymap.set({ "n", "i" }, "<LeftMouse>", margin_click, { expr = true, desc = "click a bar: what this line is, with Rollback" })
+vim.keymap.set("n", "<leader>i", function() show_line_story(vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)[1]) end, { desc = "what this line is" })
 
 -- ---- tabs, quitting, and putting the layout back ------------------------------------------------------------------------------
 
@@ -677,7 +913,7 @@ map({ "n", "i" }, "<C-s>", "<cmd>write<cr>", { desc = "save" })
 map("n", "<leader>w", "<cmd>write<cr>", { desc = "save" })
 map("n", "<leader>q", quit, { desc = "leave" })
 map("n", "<leader>?", function()
-  vim.notify("SPACE e  sidebar\nTab / Shift-Tab  next / previous tab\nRed line = what it was, green = what it is. SPACE r puts a block back, SPACE R all, SPACE d hides the red\nSPACE x  close tab\nSPACE l  put the layout back\nCtrl-s  save\n:wq  save everything and leave: hm shows the diff and asks before it applies\n:q  leave (asks about unsaved files)    :q!  leave, nothing applied", vim.log.levels.INFO)
+  vim.notify("SPACE e  sidebar\nTab / Shift-Tab  next / previous tab\nRed line = what it was, green = what it is. SPACE r puts a block back, SPACE R all, SPACE d hides the red\nSPACE x  close tab\nSPACE i  what this line is (a click on the margin does the same)\nSPACE l  put the layout back\nCtrl-s  save\n:wq  save everything and leave: hm shows the diff and asks before it applies\n:q  leave (asks about unsaved files)    :q!  leave, nothing applied", vim.log.levels.INFO)
 end, { desc = "help" })
 
 -- ---- live: the session follows the cluster ----------------------------------------------------------------------------------------------------

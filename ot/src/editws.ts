@@ -19,6 +19,8 @@ export type Meta = { namespace: string; context: string; history: Revision[]; gr
 export const metaPath = (dir: string) => `${dir}.meta.json`
 // the left side of each file's diff, laid out like the session (the editor opens it beside the file)
 export const baseDir = (dir: string) => `${dir}.base`
+// each file as hm last wrote it: what the editor's margin compares your edits with (green added, blue changed, red removed, as in an IDE's git margin)
+export const origDir = (dir: string) => `${dir}.orig`
 
 export const sessionDir = (context: string, ns: string, home = homedir()) => join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "hm", "ws", context || "current", ns)
 
@@ -66,10 +68,12 @@ const writeMeta = (dir: string, meta: Meta) => {
 export function writeSession(dir: string, context: string, ns: string, items: any[], history: Revision[] = [], place?: (item: any) => string, groups?: GroupMeta[], chartOf?: (item: any) => any, previousOf?: Previous): Session {
   rmSync(dir, { recursive: true, force: true })
   rmSync(baseDir(dir), { recursive: true, force: true })
+  rmSync(origDir(dir), { recursive: true, force: true })
   const meta: Meta = { namespace: ns, context, history, ...(groups ? { groups } : {}), files: {}, seq: 0, syncedAt: Date.now(), stale: [] }
   const infos: FileInfo[] = []
   for (const e of buildEntries(items, place, chartOf, previousOf)) {
     writeFile(join(dir, e.info.file), e.info.text)
+    writeFile(join(origDir(dir), e.info.file), e.info.text)
     if (e.baseline) writeFile(join(baseDir(dir), e.info.file), e.baseline.text)
     infos.push(e.info)
     meta.files[e.info.file] = metaOf(e)
@@ -100,6 +104,7 @@ export function syncSession(session: Session, items: any[], history: Revision[],
     const cur = infos.find((i) => i.file === file)
     if (!cur) {
       writeFile(join(dir, file), e.info.text)
+      writeFile(join(origDir(dir), file), e.info.text)
       infos.push(e.info)
       result.added.push(file)
     } else {
@@ -108,6 +113,7 @@ export function syncSession(session: Session, items: any[], history: Revision[],
       const changed = withoutVersion(e.info.text) !== withoutVersion(cur.text)
       if (!edited && (changed || onDisk === undefined)) {
         writeFile(join(dir, file), e.info.text)
+        writeFile(join(origDir(dir), file), e.info.text) // the margin compares with the cluster's latest, for a file nobody edited
         cur.text = e.info.text
         result.updated.push(file)
       } else if (edited && changed) result.stale.push(file)
@@ -124,6 +130,7 @@ export function syncSession(session: Session, items: any[], history: Revision[],
     if (onDisk !== undefined && onDisk !== cur.text) continue // it has edits in it: it stays, as it is
     rmSync(join(dir, cur.file), { force: true })
     rmSync(join(baseDir(dir), cur.file), { force: true })
+    rmSync(join(origDir(dir), cur.file), { force: true })
     infos.splice(infos.indexOf(cur), 1)
     delete meta.files[cur.file]
     result.removed.push(cur.file)

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { groupItems } from "./graph"
-import { categoryTable, clusterWideTable, decorate, eventSummary, eventsSentence, homeTable, nsHomeTable } from "./pages"
+import { ICON } from "./icons"
+import { categoryTable, clusterWideTable, decorate, eventSummary, eventsSentence, homeTable, nsHomeTable, statsOf } from "./pages"
 
 const meta = (name: string, labels?: any) => ({ name, namespace: "app", labels })
 const pod = { kind: "Pod", metadata: meta("p", { app: "a" }), spec: {}, status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } }
@@ -25,7 +26,7 @@ test("gateway kinds appear only when the cluster has Gateway API", () => {
 
 test("a category lists its kinds with counts", () => {
   const t = categoryTable(it, "workloads", false)
-  expect(t.rows.find((r) => r.name === "deployments")!.cells.slice(0, 3)).toEqual(["Deployments", "1", "✖ 1"])
+  expect(t.rows.find((r) => r.name === "deployments")!.cells.slice(0, 3)).toEqual([`${ICON.deployments} Deployments`, "1", "✖ 1"])
   expect(categoryTable(it, "nonsense", false).rows).toEqual([])
 })
 
@@ -90,7 +91,7 @@ describe("events, said honestly", () => {
   })
   test("the count on the category page is the number of events the list will show, not the number of warnings", () => {
     const it = world([warn(38)], 57)
-    expect(categoryTable(it, "events", false, NOW).rows[0]!.cells).toEqual(["Events", "57", ""])
+    expect(categoryTable(it, "events", false, NOW).rows[0]!.cells).toEqual([`${ICON.events} Events`, "57", ""])
   })
   test("no warnings at all says so", () => {
     expect(eventsSentence(eventSummary(world([], 12), NOW))).toBe("12 events · no warnings")
@@ -122,5 +123,20 @@ test("a list says who manages each object, and a hand change on top of a release
   const d = decorate("services", table, withOrigin, "app")
   expect(d.rows[0]!.cells.at(-2)).toBe("helm ticketrush + hand (1)")
   expect(d.rows[0]!.cells.at(-1)).toContain("hand-written")
-  expect(homeTable(withOrigin, { users: 0, degraded: 0, level: "healthy" }, 5).rows[1]!.cells[2]).toBe("· 1")
+  expect(homeTable(withOrigin, { users: 0, degraded: 0, level: "healthy" }, 5, 1).rows[1]!.cells[2]).toBe("· 1") // the count comes from comparing values, not from the managed fields
+  expect(homeTable(withOrigin, { users: 0, degraded: 0, level: "healthy" }, 5).rows[1]!.cells[2]).toBe("")
+})
+
+test("the cards count what is well: nodes ready, pods running and ready (a finished job's pod is not counted), deployments at their replicas, scaled to zero is not ready", () => {
+  const ready = (ok: boolean) => ({ conditions: [{ type: "Ready", status: ok ? "True" : "False" }] })
+  const stats = statsOf({
+    nodes: [{ status: ready(true) }, { status: ready(false) }],
+    pods: [{ status: { phase: "Running", ...ready(true) } }, { status: { phase: "Running", ...ready(false) } }, { status: { phase: "Succeeded" } }, { metadata: { deletionTimestamp: "x" }, status: { phase: "Running", ...ready(true) } }],
+    deployments: [{ spec: { replicas: 2 }, status: { readyReplicas: 2 } }, { spec: { replicas: 2 }, status: { readyReplicas: 1 } }, { spec: { replicas: 0 }, status: {} }],
+    namespaces: [{}, {}, {}],
+  } as any)
+  expect(stats.nodes).toEqual({ ready: 1, total: 2 })
+  expect(stats.pods).toEqual({ ready: 1, total: 2 })
+  expect(stats.deployments).toEqual({ ready: 1, total: 3 })
+  expect(stats.namespaces).toBe(3)
 })
