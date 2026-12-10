@@ -133,7 +133,7 @@ end
 vim.opt.fillchars = { eob = " ", fold = " ", foldopen = "\u{f078}", foldclose = "\u{f054}", foldsep = " ", vert = "\u{2502}" }
 vim.opt.foldmethod = "indent" -- a YAML section folds: za toggles, zM closes all, zR opens all
 vim.opt.foldlevelstart = 99
-vim.opt.foldcolumn = "1"
+vim.opt.foldcolumn = "0" -- the digits of a fold column say nothing here; za still folds
 vim.opt.pumblend = 8
 vim.opt.winblend = 0
 
@@ -303,7 +303,6 @@ if not vim.env.HM_NO_PLUGINS then
           end
           vim.cmd("Neotree show left")
           vim.cmd("wincmd p")
-          vim.defer_fn(function() pcall(open_panels) end, 30)
         end
       end,
     })
@@ -315,6 +314,7 @@ end
 vim.api.nvim_set_hl(0, "HmPanelTitle", { fg = "#7aa2f7", bold = true })
 
 local panels = {}
+local changes_fill, revisions_fill -- defined once what they need exists (below)
 
 -- A scratch window in a split. `fill()` returns the lines and, for each line, where Enter goes: { file = relative path, line = n }.
 local function panel(name, place, size, fill)
@@ -330,6 +330,7 @@ local function panel(name, place, size, fill)
   vim.bo[buf].filetype = "hm-panel"
   for _, opt in ipairs({ "number", "relativenumber", "cursorline", "wrap" }) do vim.wo[win][opt] = (opt == "cursorline") end
   vim.wo[win].signcolumn = "no"
+  vim.wo[win].foldcolumn = "0"
   vim.wo[win].winfixwidth = true
   vim.wo[win].winbar = "%#HmPanelTitle# " .. name
   if size then vim.api.nvim_win_set_width(win, size) end
@@ -355,22 +356,6 @@ local function panel(name, place, size, fill)
   return p
 end
 
-local function changes_fill()
-  local lines, targets = {}, {}
-  local total = 0
-  for file, info in pairs(meta and meta.files or {}) do
-    for _, m in ipairs(info.marks or {}) do
-      if m.kind == "hand" then
-        total = total + 1
-        lines[#lines + 1] = ("✎ %s:%d  %s %s"):format(file:gsub("%.yaml$", ""), m.line, m.who, hhmm(m.time))
-        targets[#lines] = { file = file, line = m.line }
-      end
-    end
-  end
-  if total == 0 then lines = { "● nothing changed by hand", "  in this namespace's manifests" } end
-  return lines, targets
-end
-
 local function outline_fill()
   local lines, targets = {}, {}
   local buf = vim.fn.bufnr("#") > 0 and vim.fn.bufnr("#") or 0
@@ -391,36 +376,20 @@ local function outline_fill()
   return lines, targets
 end
 
-local function revisions_fill()
-  local lines = {}
-  for _, h in ipairs(meta and meta.history or {}) do
-    local mark = h.status == "deployed" and "●" or (h.status == "failed" and "✖" or "·")
-    lines[#lines + 1] = ("%s %s  %s  %s"):format(mark, tostring(h.revision), h.status, (h.updated or ""):sub(12, 16))
-    lines[#lines + 1] = "    " .. (h.description or ""):sub(1, 60)
-  end
-  if #lines == 0 then lines = { "(no Helm release for these manifests)" } end
-  return lines, {}
-end
-
-open_panels = function()
+-- One panel at a time on the right, opened when asked for (SPACE c / o / v) and closed by the same key: nothing in the way by default.
+local PANELS = { CHANGES = { fill = function() return changes_fill() end, key = "c" }, OUTLINE = { fill = outline_fill, key = "o" }, REVISIONS = { fill = function() return revisions_fill() end, key = "v" } }
+local function toggle_panel(name)
   local back = vim.api.nvim_get_current_win()
-  local right = panel("CHANGES", "botright vsplit", 40, changes_fill)
-  panel("REVISIONS", "belowright 10split", nil, revisions_fill)
-  vim.api.nvim_set_current_win(back)
-  -- the outline sits under the sidebar, as in nvim-ide
-  for _, w in ipairs(vim.api.nvim_list_wins()) do
-    if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "neo-tree" then
-      vim.api.nvim_set_current_win(w)
-      panel("OUTLINE", "belowright 14split", nil, outline_fill)
-      break
-    end
+  local was_open = panels[name] and vim.api.nvim_win_is_valid(panels[name].win)
+  for n, p in pairs(panels) do
+    if p and vim.api.nvim_win_is_valid(p.win) then pcall(vim.api.nvim_win_close, p.win, true) end
+    panels[n] = nil
   end
-  vim.api.nvim_set_current_win(back)
-  vim.api.nvim_create_autocmd({ "BufEnter", "TextChanged", "BufWritePost" }, {
-    callback = function() if panels.OUTLINE then panels.OUTLINE.refresh() end end,
-  })
+  if was_open then return end
+  panel(name, "botright vsplit", 46, PANELS[name].fill)
+  if vim.api.nvim_win_is_valid(back) then vim.api.nvim_set_current_win(back) end
 end
-
+open_panels = function() toggle_panel("CHANGES") end
 vim.api.nvim_create_user_command("HmPanels", open_panels, {})
 
 -- ---- what it was, in the file itself -----------------------------------------------------------------------------------------------------
@@ -562,6 +531,53 @@ local function inline(buf)
   end
 end
 
+-- The CHANGES panel: every block that differs from what it should be, in every file of the session, as `was → now`; Enter goes there.
+changes_fill = function()
+  local lines, targets = {}, {}
+  local files = {}
+  for file, info in pairs(meta and meta.files or {}) do if info.baseline then files[#files + 1] = file end end
+  table.sort(files)
+  for _, file in ipairs(files) do
+    local info = meta.files[file]
+    local old = baseline_lines(file)
+    local f = io.open(real(ws) .. "/" .. file, "r")
+    if old and f then
+      local new = vim.split(f:read("*a"), "\n", { plain = true })
+      f:close()
+      if new[#new] == "" then table.remove(new) end
+      local list = vim.diff(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices", algorithm = "patience" })
+      for _, h in ipairs(list) do
+        local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+        lines[#lines + 1] = ("%s/%s  %s"):format(info.kind, info.name, path_of(new, math.max(1, math.min(sb, #new))))
+        targets[#lines] = { file = file, line = math.max(sb, 1) }
+        lines[#lines + 1] = ("   was %s  \u{2192}  now %s"):format(ca > 0 and value_of(old[sa], ca - 1) or "(not there)", cb > 0 and value_of(new[sb], cb - 1) or "(removed)")
+        targets[#lines] = targets[#lines - 1]
+      end
+    end
+  end
+  if #lines == 0 then lines = { "\u{25cf} nothing differs from a release", "  in this session" } end
+  return lines, targets
+end
+
+-- The REVISIONS panel: each release on its own, newest revision first, so "6 deployed" is never mixed up with another release's "1".
+revisions_fill = function()
+  local lines, order, by = {}, {}, {}
+  for _, h in ipairs(meta and meta.history or {}) do
+    if not by[h.release] then by[h.release] = {}; order[#order + 1] = h.release end
+    table.insert(by[h.release], h)
+  end
+  for _, rel in ipairs(order) do
+    lines[#lines + 1] = "\u{f013} " .. rel
+    table.sort(by[rel], function(a, b) return tonumber(a.revision) > tonumber(b.revision) end)
+    for _, h in ipairs(by[rel]) do
+      local glyph = h.status == "deployed" and "\u{25cf}" or (h.status == "failed" and "\u{2716}" or "\u{b7}")
+      lines[#lines + 1] = ("  %s %s  %s  %s%s"):format(glyph, tostring(h.revision), h.status or "", hhmm(h.updated), (h.description and h.description ~= "") and ("  " .. h.description:sub(1, 40)) or "")
+    end
+  end
+  if #lines == 0 then lines = { "(no Helm release for these manifests)" } end
+  return lines, {}
+end
+
 local function revert(all)
   local buf = vim.api.nvim_get_current_buf()
   local list = hunks[buf]
@@ -640,7 +656,6 @@ local function layout()
   panels = {}
   if vim.fn.exists(":Neotree") == 2 then pcall(vim.cmd, "Neotree show left") end
   vim.cmd("wincmd p")
-  pcall(open_panels)
 end
 vim.api.nvim_create_user_command("HmLayout", layout, {})
 
@@ -652,6 +667,9 @@ map("n", "<Tab>", "<cmd>bnext<cr>", { desc = "next tab" })
 map("n", "<S-Tab>", "<cmd>bprevious<cr>", { desc = "previous tab" })
 map("n", "<leader>x", function() close_tab() end, { desc = "close tab" })
 map("n", "<leader>l", layout, { desc = "put the layout back" })
+map("n", "<leader>c", function() toggle_panel("CHANGES") end, { desc = "list of what differs, field by field" })
+map("n", "<leader>o", function() toggle_panel("OUTLINE") end, { desc = "outline of this file" })
+map("n", "<leader>v", function() toggle_panel("REVISIONS") end, { desc = "the release revisions" })
 map("n", "<leader>d", toggle_before, { desc = "show or hide the old lines" })
 map("n", "<leader>r", function() revert(false) end, { desc = "put this block back to the red line" })
 map("n", "<leader>R", function() revert(true) end, { desc = "put every block back" })
