@@ -1,0 +1,30 @@
+import { expect, test } from "bun:test"
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { cachedManifest, parseReleaseRows, revisionsOf } from "./helmcache"
+
+test("a manifest is asked of helm once per revision and read from disk after that; an empty answer is not remembered", async () => {
+  const home = mkdtempSync(join(tmpdir(), "hm-hc-"))
+  let calls = 0
+  const ask = async () => (++calls, "kind: Deployment")
+  expect(await cachedManifest("c", "ns", "rel", "6", ask, home)).toBe("kind: Deployment")
+  expect(await cachedManifest("c", "ns", "rel", "6", ask, home)).toBe("kind: Deployment")
+  expect(calls).toBe(1)
+  expect(await cachedManifest("c", "ns", "rel", "7", ask, home)).toBe("kind: Deployment")
+  expect(calls).toBe(2) // another revision is another file
+  let failing = 0
+  expect(await cachedManifest("c", "ns", "bad", "1", async () => (++failing, ""), home)).toBe("")
+  await cachedManifest("c", "ns", "bad", "1", async () => (++failing, ""), home)
+  expect(failing).toBe(2)
+  expect(await cachedManifest("c", "ns", "rel", undefined, ask, home)).toBe("kind: Deployment") // no revision: not cached
+  expect(calls).toBe(3)
+})
+
+test("the release secrets say the revision in force and the one before it", () => {
+  const rows = parseReleaseRows("ticketrush ticketrush 6 deployed 2026-12-10T05:32:50Z\nticketrush ticketrush 5 failed 2026-12-10T05:32:40Z\nticketrush ticketrush 2 superseded 2026-12-09T15:11:37Z\nticketrush ticketrush 4 superseded 2026-12-10T05:32:24Z\nkube-system aws-load-balancer-controller 1 deployed 2026-12-09T13:44:00Z\nweird line")
+  expect(rows).toHaveLength(5)
+  expect(revisionsOf(rows, "ticketrush", "ticketrush")).toEqual({ current: "6", previous: "4" }) // a failed attempt is not "the previous revision"
+  expect(revisionsOf(rows, "kube-system", "aws-load-balancer-controller")).toEqual({ current: "1" })
+  expect(revisionsOf(rows, "x", "y")).toEqual({})
+})

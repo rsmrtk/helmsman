@@ -1,7 +1,8 @@
 // The pages above the object lists: what is in a cluster, what is in a namespace, what is in a category. They are
 // built from the same index as the relations, so every count and every warning sign agrees with what the next page shows.
 
-import { problems, serviceBackends, type Items } from "./graph"
+import { originOfRef, problems, serviceBackends, type Items } from "./graph"
+import { originLabel } from "./provenance"
 import type { Table } from "./model"
 
 export type Category = { id: string; title: string; kinds: string[] }
@@ -116,6 +117,7 @@ export function homeTable(it: Items, problems: { users: number; degraded: number
     columns: ["NAME", "WHAT IS IN IT", "PROBLEMS"],
     rows: [
       { name: "problems", cells: ["Problems now", problems === undefined ? "reading the cluster..." : problems.level === "recovering" ? `↻ recovering: no problem for ${Math.round((problems.clearFor ?? 0) / 1000)}s, confirming it stays gone: Enter opens the list` : total ? `${problems.users ? "✖ BROKEN" : "▲ DEGRADED"}: ${problems.users} users feel, ${problems.degraded} degraded: Enter opens the list` : "● healthy: nothing is failing", total ? `${mark} ${total}` : problems?.level === "recovering" ? `${RANK_MARK[2]} ↻` : ""] },
+      { name: "changes", cells: ["Changes", "opens in the editor what changed: drifted from a release, by hand, by a release", driftedCount(it) ? `${RANK_MARK[3]} ${driftedCount(it)}` : ""] },
       { name: "namespaces", cells: ["Namespaces", namespaces < 0 ? "reading the cluster..." : plural(namespaces, "namespace", "namespaces"), ""] },
       { name: "nodes", cells: ["Nodes", namespaces < 0 ? "reading the cluster..." : plural(count(it, "nodes"), "node", "nodes"), problemCell(it, ["nodes"])] },
       { name: "database", cells: ["Database", "connections, open transactions, who waits for whom, and which pod each client is", ""] },
@@ -123,6 +125,8 @@ export function homeTable(it: Items, problems: { users: number; degraded: number
     ],
   }
 }
+
+const driftedCount = (it: Items) => (it.origins ?? []).filter((t: any) => t.origin?.source === "release+hand").length
 
 export function clusterWideTable(it: Items, gateway: boolean): Table {
   return {
@@ -132,6 +136,9 @@ export function clusterWideTable(it: Items, gateway: boolean): Table {
 }
 
 // Kinds whose lists get the PROBLEMS column (and, for services, what is behind them): the same checks as the pages above.
+// the kinds whose lists say who manages them (a release, or a hand), and which `o` opens the origin page for
+export const ORIGIN_KINDS = new Set(["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers"])
+
 export const DECORATED = new Set(["deployments", "statefulsets", "daemonsets", "replicasets", "services", "ingresses", "jobs", "horizontalpodautoscalers", "persistentvolumeclaims", "endpointslices", "httproutes", "grpcroutes", "nodes", "resourcequotas"])
 
 export function decorate(kind: string, table: Table, it: Items, scopeNs: string | undefined): Table {
@@ -139,7 +146,9 @@ export function decorate(kind: string, table: Table, it: Items, scopeNs: string 
   const find = (row: { ns?: string; name: string }) => (it[kind] ?? []).find((o) => o.metadata?.name === row.name && (!(row.ns ?? scopeNs) || o.metadata?.namespace === (row.ns ?? scopeNs)))
   const columns = [...table.columns]
   const svc = kind === "services"
+  const origin = ORIGIN_KINDS.has(kind)
   if (svc) columns.push("SELECTS", "ENDPOINTS")
+  if (origin) columns.push("ORIGIN")
   columns.push("PROBLEMS")
   return {
     columns,
@@ -149,6 +158,10 @@ export function decorate(kind: string, table: Table, it: Items, scopeNs: string 
       if (svc) {
         const b = o && o.spec?.selector ? serviceBackends(it, o) : undefined
         cells.push(b ? `${b.pods.length} pod${b.pods.length === 1 ? "" : "s"}` : "", b ? `${b.ready}/${b.pods.length} ready` : "")
+      }
+      if (origin) {
+        const og = originOfRef(it, kind, o?.metadata?.namespace ?? row.ns ?? scopeNs, row.name)
+        cells.push(og ? originLabel(og) : "")
       }
       const ps = o ? problems(it, kind, o).sort((a, b) => a.rank - b.rank) : []
       cells.push(ps.length ? `${RANK_MARK[ps[0]!.rank]} ${ps.map((p) => p.text).join("; ")}`.slice(0, 56) : "")

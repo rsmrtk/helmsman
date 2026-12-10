@@ -23,6 +23,16 @@ export function explain(stderr: string, context?: string): string {
   return bare.trim() || "kubectl failed"
 }
 
+// helm, read-only calls only (get manifest, list): its own first stderr line when it fails, or nothing when helm is not installed.
+export function helm(args: string[], context?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("helm", context ? [`--kube-context=${context}`, ...args] : args, { timeout: 20_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(String(stderr).split("\n")[0] || error.message))
+      else resolve(stdout)
+    })
+  })
+}
+
 // `context` picks one kubeconfig cluster without touching the user's current context. The `--context=<name>` form
 // keeps a name that starts with "-" from being read as another flag.
 export function kubectl(args: string[], context?: string): Promise<string> {

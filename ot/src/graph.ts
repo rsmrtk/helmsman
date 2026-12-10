@@ -20,6 +20,8 @@ const PLURAL: Record<string, string> = {
   ValidatingWebhookConfiguration: "validatingwebhookconfigurations", MutatingWebhookConfiguration: "mutatingwebhookconfigurations", CustomResourceDefinition: "customresourcedefinitions",
 }
 
+import { driftProblem, risksOf, type Origin } from "./provenance"
+
 export const pluralOf = (kind: string) => PLURAL[kind] ?? kind.toLowerCase() + "s"
 
 // One list per kind. A secret keeps its name and type only: the values are never read into memory here.
@@ -270,6 +272,16 @@ const short = (s: unknown, n = 90) => String(s ?? "").replace(/\s+/g, " ").slice
 
 export const flags = (it: Items, kind: string, o: any, now = new Date()): string[] => problems(it, kind, o, now).map((p) => p.text)
 
+// Who wrote each object, read once per index and looked up by kind, namespace and name.
+const originIndex = new WeakMap<object, Map<string, Origin>>()
+export function originOfRef(it: Items, kind: string, ns: string | undefined, name: string): Origin | undefined {
+  const list = it.origins
+  if (!list) return undefined
+  let map = originIndex.get(list)
+  if (!map) originIndex.set(list, (map = new Map(list.map((t: any) => [`${t.okind}/${t.metadata.namespace ?? ""}/${t.metadata.name}`, t.origin as Origin]))))
+  return map.get(`${kind}/${ns ?? ""}/${name}`)
+}
+
 export function problems(it: Items, kind: string, o: any, now = new Date()): Problem[] {
   const out: Problem[] = []
   const add = (rank: Problem["rank"], text: string, next?: string) => out.push({ rank, text, next })
@@ -428,6 +440,10 @@ export function problems(it: Items, kind: string, o: any, now = new Date()): Pro
       if (o.status?.phase === "Terminating" && minutesSince(o.metadata?.deletionTimestamp, now) > 5) add(2, "stuck terminating", "a finalizer or an object inside will not go away")
       break
   }
+  // a release owns it and a hand changed it; a setting that takes the service down at the next update
+  const drift = driftProblem(originOfRef(it, kind, ns, name))
+  if (drift) add(3, drift, "o puts the chart's value next to the cluster's")
+  for (const risk of risksOf(kind, o)) add(3, risk)
   // the cluster's own DNS is the one thing everything else depends on
   if (ns === "kube-system" && /coredns|kube-dns/.test(name)) for (const p of out) if (p.rank === 2) p.rank = 1
   // two paths of one ingress can name the same missing backend: say it once

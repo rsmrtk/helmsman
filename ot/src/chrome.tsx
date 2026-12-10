@@ -50,6 +50,9 @@ export const SORT_KEY = "3"
 export const digitOf = (favourite: number) => (favourite < 3 ? favourite : favourite + 1)
 export const favouriteOf = (digit: number): number | undefined => (digit === 3 ? undefined : digit < 3 ? digit : digit - 1)
 
+// What the header says when objects of a release no longer match its chart (nothing when none do): D opens them.
+export const driftChip = (n?: number) => (n && n > 0 ? `\u{270e} ${n} drifted` : "")
+
 export function headerLine(input: {
   index: number
   width: number
@@ -78,6 +81,9 @@ export function headerLine(input: {
   detail?: string
   /** what is wrong right now, on every page: who feels it, what is degraded, what cleared lately */
   badge?: { level: "broken" | "degraded" | "recovering" | "healthy"; users: number; degraded: number; cleared: number; clearFor: number }
+  /** objects of a release whose value differs from the release's chart: a click on the line opens them */
+  drifted?: number
+  onDrifted?: () => void
 }): JSX.Element {
   const centred = (text: string) => " ".repeat(Math.max(0, Math.floor((input.width - text.length) / 2)))
   // Row 0: a back arrow at the left and a theme button at the right, both clickable.
@@ -101,15 +107,17 @@ export function headerLine(input: {
     const b = input.badge
     // always there once the cluster has been read, so "is something wrong?" never depends on the absence of a mark
     const badge = !b ? "" : b.level === "broken" ? `✖ ${b.users} broken${b.degraded ? `  ▲ ${b.degraded}` : ""}` : b.level === "degraded" ? `▲ ${b.degraded} degraded` : b.level === "recovering" ? `↻ recovering ${Math.round(b.clearFor / 1000)}s` : "● ok"
-    const plain = `${chip ? ` ${chip}   ` : ""}${input.context}  ${mode}   ${k8s}   v${input.app}${badge ? "   " + badge : ""}`
+    const drift = driftChip(input.drifted)
+    const plain = `${chip ? ` ${chip}   ` : ""}${input.context}  ${mode}   ${k8s}   v${input.app}${badge ? "   " + badge : ""}${drift ? "   " + drift : ""}`
     return (
-      <text wrapMode="none">
+      <text wrapMode="none" onMouseUp={drift && input.onDrifted ? click(input.onDrifted) : undefined}>
         <span>{centred(plain)}</span>
         {chip ? <span style={{ fg: PAL.black, bg: PAL.orange, bold: true }}>{` ${chip} `}</span> : null}
         <span style={{ fg: PAL.white, bold: true }}>{(chip ? "  " : "") + input.context}</span>
         <span style={{ fg: input.readOnly ? PAL.darkOrange : PAL.navajo }}>{"  " + mode}</span>
         <span style={{ fg: PAL.slate }}>{"   " + k8s + "   v" + input.app}</span>
         {badge ? <span style={{ fg: b!.level === "broken" ? PAL.orangeRed : b!.level === "healthy" ? PAL.navajo : PAL.darkOrange, bold: true }}>{"   " + badge}</span> : null}
+        {drift ? <span style={{ fg: PAL.purple, bold: true }}>{"   " + drift}</span> : null}
       </text>
     )
   }

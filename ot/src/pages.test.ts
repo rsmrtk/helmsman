@@ -39,7 +39,7 @@ test("the cluster home leads with what users feel", () => {
   expect(blip.cells[1]).toContain("↻ recovering: no problem for 25s")
   expect(blip.cells[2]).toBe("▲ ↻")
   expect(homeTable(it, undefined, 5).rows[0]!.cells[1]).toContain("reading")
-  expect(homeTable(it, { users: 0, degraded: 0, level: "healthy" }, 5).rows.map((r) => r.name)).toEqual(["problems", "namespaces", "nodes", "database", "clusterwide"])
+  expect(homeTable(it, { users: 0, degraded: 0, level: "healthy" }, 5).rows.map((r) => r.name)).toEqual(["problems", "changes", "namespaces", "nodes", "database", "clusterwide"])
 })
 
 test("cluster-wide counts", () => {
@@ -50,9 +50,9 @@ test("cluster-wide counts", () => {
 test("a list gets a PROBLEMS column, and services also what is behind them", () => {
   const table = { columns: ["NAME", "TYPE"], rows: [{ name: "ok", cells: ["ok", "ClusterIP"] }, { name: "bad", cells: ["bad", "ClusterIP"] }] }
   const d = decorate("services", table, it, "app")
-  expect(d.columns).toEqual(["NAME", "TYPE", "SELECTS", "ENDPOINTS", "PROBLEMS"])
-  expect(d.rows[0]!.cells).toEqual(["ok", "ClusterIP", "1 pod", "1/1 ready", ""])
-  expect(d.rows[1]!.cells).toEqual(["bad", "ClusterIP", "0 pods", "0/0 ready", "✖ selects no pod"])
+  expect(d.columns).toEqual(["NAME", "TYPE", "SELECTS", "ENDPOINTS", "ORIGIN", "PROBLEMS"])
+  expect(d.rows[0]!.cells).toEqual(["ok", "ClusterIP", "1 pod", "1/1 ready", "", ""])
+  expect(d.rows[1]!.cells).toEqual(["bad", "ClusterIP", "0 pods", "0/0 ready", "", "✖ selects no pod"])
   expect(decorate("pods", table, it, "app")).toBe(table) // not every kind is decorated
 })
 
@@ -109,4 +109,18 @@ describe("the events list", () => {
     const table = { columns: ["LAST SEEN", "TYPE"], rows: [{ name: "old", cells: ["45m", "Normal"] }, { name: "new", cells: ["20s", "Normal"] }, { name: "mid", cells: ["5m", "Normal"] }] }
     expect(sortRows(table, { column: "LAST SEEN", desc: false }).map((r) => r.name)).toEqual(["new", "mid", "old"])
   })
+})
+
+test("a list says who manages each object, and a hand change on top of a release is a problem worth knowing", async () => {
+  const { originOf } = await import("./provenance")
+  const live = { kind: "Service", metadata: { name: "ok", namespace: "app", annotations: { "meta.helm.sh/release-name": "ticketrush" }, managedFields: [
+    { manager: "helm", operation: "Update", time: "2026-12-10T05:32:50Z", fieldsV1: { "f:spec": { "f:ports": {} } } },
+    { manager: "kubectl-patch", operation: "Update", time: "2026-12-10T05:14:35Z", fieldsV1: { "f:spec": { "f:type": {} } } },
+  ] } }
+  const withOrigin = { ...it, origins: [{ okind: "services", metadata: { name: "ok", namespace: "app" }, origin: originOf(live) }] }
+  const table = { columns: ["NAME", "TYPE"], rows: [{ name: "ok", cells: ["ok", "ClusterIP"] }] }
+  const d = decorate("services", table, withOrigin, "app")
+  expect(d.rows[0]!.cells.at(-2)).toBe("helm ticketrush + hand (1)")
+  expect(d.rows[0]!.cells.at(-1)).toContain("hand-written")
+  expect(homeTable(withOrigin, { users: 0, degraded: 0, level: "healthy" }, 5).rows[1]!.cells[2]).toBe("· 1")
 })

@@ -243,6 +243,29 @@ the last restart, `t` cycles 100, 400 and 2000 lines, `r` shows raw JSON (struct
 by level), `C` goes back to the containers. When there is nothing to read hm says why (kubectl's answer, the container's state, the pod's events).
 `q` goes back one page and does nothing on the first page; `:qa` quits.
 
+**Who changed what.** Lists of deployments, stateful sets, daemon sets, services, ingresses and autoscalers have an `ORIGIN` column: `helm ticketrush`
+(a release owns it), `helm ticketrush + hand (2)` (a release owns it and somebody changed fields by hand since), `kubectl, no release`. It comes from
+`metadata.managedFields`, which records who wrote every field and when. `o` on a row opens the object's origin: who wrote what, the fields changed by hand
+with the cluster's value next to the chart's (`helm get manifest`), the risks (`strategy: Recreate` stops every pod at the next update), and how to put it
+back through the release. The **Changes** row on the cluster page (or `:changes`) opens straight into the editor, with the changes as the tree. It starts from the release: **Drifted
+changes** (violet) are objects of a release whose value differs from the release's chart (a field a hand wrote with the same value is not a change),
+**Hands changes** (red) are objects outside a release that were changed after kubectl created them (an object kubectl created and nobody touched is not
+listed at all), **Helm changes** (blue) are what a release wrote in the last day. Each has a folder per kind and the manifests inside.
+
+**Drift in the header.** When objects of a release no longer match their chart (a value differs, not merely who wrote it) the header says `✎ N drifted`; `D`, or a
+click on that line, opens them in the editor. It is checked after every read of the cluster with the same test the Changes editor uses.
+
+**The editor is live.** While it is open hm reads the cluster again every few seconds and the session follows it: a new change appears in the tree, an object you
+fix (in the editor or anywhere else) leaves its group by itself, open files that nobody edited are re-read, and the bar says `live HH:MM:SS`. A file with
+edits in it is never overwritten; if the cluster changed that object after you opened it the bar says so, and hm refuses to apply a stale edit.
+
+**The editor.** `y` on a manifest opens the namespace's manifests in nvim with its own configuration (`~/.config/hm-nvim`, your nvim is not touched; your
+settings go in `user.lua`): the manifests as a tree on the left, every open one a tab, an outline under the tree, and on the right CHANGES (the fields
+changed by hand, Enter jumps there) and REVISIONS (the release's Helm history, failed ones too). Where a field differs from what the data proves it should be (the release's chart, what `kubectl apply` last sent, or the previous release revision), the old line shows in red just above the changed one and the changed line is lit green, in the file itself, with the source named under the first line, where plain words say what it was and what it is, field by field, and a **Restore to release** button in the bar above (it takes clicks) puts every such field back; `SPACE r` puts a block back, `SPACE R` all of them, `SPACE d` hides the red. Lines are marked green when a release wrote them and
+orange, with who and when, when a hand did. Nothing is applied while it is open: leave with `q` (or `:q`, `:wq`, `ZZ`: they all leave; with unsaved manifests it asks once: save, discard or stay), and hm shows the diff and asks, then replaces the objects (the
+resource version makes it fail if somebody else changed the object meanwhile). `:q!` discards. Pause after SPACE and the keys appear. The first run fetches the plugins from GitHub once.
+`HM_PLAIN_EDITOR=1` keeps the old `kubectl edit`. The editor's font is your terminal's. With kitty, `export HM_EDITOR_FONT="Comic Relief"` opens the editor in a window of its own with that font (a terminal draws every letter in a cell of the same width, so a monospace font such as Comic Mono looks best). Secrets are never written out.
+
 The bottom line shows the keys of the page you are on, with what Enter does here. The header shows what is wrong on every page
 (`✖` users feel it, `▲` degraded, `· n cleared` recently); `!` opens it from anywhere. On the problems page the cursor moves over the
 findings: Enter opens the object, `l` its logs, `e` its events, `d` describes it.

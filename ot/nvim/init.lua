@@ -1,0 +1,740 @@
+-- helmsman's editor. Managed by hm and written again on every upgrade: put your own settings in ~/.config/hm-nvim/user.lua.
+-- It is an IDE-style layout for Kubernetes manifests: the manifests of the namespace as a tree on the left, every open one a tab on top,
+-- and every line marked by who wrote it (green: a release, orange: a hand). :wq saves; hm then shows what changed and asks before it applies.
+
+vim.g.mapleader = " "
+local o = vim.opt
+o.number = true
+o.signcolumn = "yes"
+o.termguicolors = true
+o.mouse = "a"
+o.cursorline = true
+o.expandtab = true
+o.shiftwidth = 2
+o.tabstop = 2
+o.wrap = false
+o.splitright = true
+o.showmode = false
+o.laststatus = 3
+o.updatetime = 300
+o.swapfile = false -- a crashed session must not greet the next one with "swap file exists"
+o.backup = false
+o.writebackup = false
+o.confirm = true -- :q on a changed file asks instead of refusing
+
+local ws = vim.env.HM_WS
+if ws and ws ~= "" then vim.cmd.cd(vim.fn.fnameescape(ws)) end -- the tree is rooted at the session, wherever hm was started
+
+-- ---- who wrote each line ------------------------------------------------------------------------------------------------------
+
+vim.api.nvim_set_hl(0, "HmHand", { fg = "#ff9e64", bold = true })
+vim.api.nvim_set_hl(0, "HmHandText", { fg = "#ff9e64", italic = true })
+vim.api.nvim_set_hl(0, "HmHandLine", { bg = "#33271a" })
+vim.api.nvim_set_hl(0, "HmRelease", { fg = "#9ece6a" })
+-- the groups of the Changes session: what the top folders of the tree are called and coloured
+vim.api.nvim_set_hl(0, "HmDrifted", { fg = "#bb9af7", bold = true })
+vim.api.nvim_set_hl(0, "HmHands", { fg = "#f7768e", bold = true })
+vim.api.nvim_set_hl(0, "HmHelm", { fg = "#7aa2f7", bold = true })
+local ns = vim.api.nvim_create_namespace("hm-blame")
+
+local meta
+if ws and ws ~= "" then
+  local f = io.open(vim.env.HM_META or (ws .. "/.hm-meta.json"), "r")
+  if f then
+    local ok, decoded = pcall(vim.json.decode, f:read("*a"))
+    f:close()
+    if ok then meta = decoded end
+  end
+end
+
+-- /tmp and a home on a link are the same place under two names: compare the real paths
+local function real(path) return ((vim.uv or vim.loop).fs_realpath(path)) or vim.fn.fnamemodify(path, ":p") end
+
+local function relative(path)
+  if not ws or ws == "" then return nil end
+  local prefix = real(ws) .. "/"
+  local full = real(path)
+  if full:sub(1, #prefix) ~= prefix then return nil end
+  return full:sub(#prefix + 1)
+end
+
+local groups = {}
+for _, g in ipairs(meta and meta.groups or {}) do groups[g.dir] = g end
+
+local function hhmm(t)
+  if not t then return "" end
+  local y, mo, d, h, mi = t:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+)")
+  if not y then return "" end
+  -- the cluster writes UTC; show the local clock
+  local utc = os.time({ year = y, month = mo, day = d, hour = h, min = mi, isdst = false })
+  local now = os.time()
+  local offset = os.time(os.date("*t", now)) - os.time(os.date("!*t", now))
+  return os.date("%H:%M", utc + offset + 0)
+end
+
+local function mark(buf)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local rel = meta and relative(vim.api.nvim_buf_get_name(buf))
+  local info = rel and meta.files[rel]
+  if not info then
+    if vim.api.nvim_get_current_buf() == buf then vim.wo.winbar = nil end
+    return
+  end
+  local count = vim.api.nvim_buf_line_count(buf)
+  for _, m in ipairs(info.marks or {}) do
+    if m.line <= count then
+      if m.kind == "hand" then
+        vim.api.nvim_buf_set_extmark(buf, ns, m.line - 1, 0, {
+          sign_text = "▎", sign_hl_group = "HmHand", line_hl_group = "HmHandLine",
+          virt_text = { { "   ✎ " .. (m.created and "created by " or "changed by hand: ") .. m.who .. " " .. hhmm(m.time) .. (m.chart and ("   chart: " .. m.chart) or ""), "HmHandText" } }, virt_text_pos = "eol",
+        })
+      else
+        vim.api.nvim_buf_set_extmark(buf, ns, m.line - 1, 0, { sign_text = "▎", sign_hl_group = "HmRelease" })
+      end
+    end
+  end
+  -- how many blocks still differ: counted live, so after SPACE r or the button the bar says so
+  local differing = vim.b[buf].hm_hunks
+  local gone = info.baseline and differing == 0
+  local state
+  if gone then
+    state = "%#HmRelease#● same as the release%*"
+  elseif info.source == "hand" then
+    -- no release owns it: it was applied with kubectl (a script, a person), so there is no release it could have drifted from
+    state = (info.baseline and "%#HmHand#✎ changed after the last apply" or "%#HmHand#▲ no release owns it") .. "%*"
+  elseif info.baseline and info.source == "release+hand" then
+    state = ("%%#HmHand#✎ %d differ from the release%%*"):format(differing or info.baseline.count)
+  elseif info.baseline then
+    state = ("%%#HmRelease#● %d changed by the last release%%*"):format(info.baseline.count)
+  else
+    state = "%#HmRelease#● as released%*"
+  end
+  -- short: the window is not wide. The source of "was" is written under the first line of the file.
+  local button = (info.baseline and not gone) and "%#HmButton#%@v:lua.HmRestore@ \u{f0e2} Restore to release %X%*  " or ""
+  if vim.api.nvim_get_current_buf() == buf then vim.wo.winbar = ("%s%%#Title#%s/%s%%*  %s"):format(button, info.kind, info.name, state) end
+end
+
+vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, { callback = function(a) mark(a.buf) end })
+
+local open_panels, close_tab, quit -- defined below; the plugin setup only calls them later
+
+-- Nerd Font glyphs (Font Awesome range, present in every Nerd Font): one per kind, so a tree and a tab tell what an object is at a glance.
+local KIND_ICON = {
+  deployment = "\u{f1b3}", statefulset = "\u{f1c0}", daemonset = "\u{f233}", service = "\u{f0ac}", ingress = "\u{f0e8}", configmap = "\u{f013}",
+  horizontalpodautoscaler = "\u{f080}", poddisruptionbudget = "\u{f132}", networkpolicy = "\u{f023}", cronjob = "\u{f017}",
+}
+local GROUP_ICON = { Drifted = "\u{f0ec}", Hands = "\u{f256}", Helm = "\u{f013}" }
+local function kind_of(rel) -- `Hands/configmap/x.yaml` or `configmap/x.yaml` -> configmap
+  if not rel then return nil end
+  local parts = vim.split(rel, "/", { plain = true })
+  return KIND_ICON[parts[2]] and parts[2] or (KIND_ICON[parts[1]] and parts[1] or nil)
+end
+
+vim.opt.fillchars = { eob = " ", fold = " ", foldopen = "\u{f078}", foldclose = "\u{f054}", foldsep = " ", vert = "\u{2502}" }
+vim.opt.foldmethod = "indent" -- a YAML section folds: za toggles, zM closes all, zR opens all
+vim.opt.foldlevelstart = 99
+vim.opt.foldcolumn = "1"
+vim.opt.pumblend = 8
+vim.opt.winblend = 0
+
+-- ---- the layout: sidebar, tabs, status ----------------------------------------------------------------------------------------
+
+if not vim.env.HM_NO_PLUGINS then
+  local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
+  if not (vim.uv or vim.loop).fs_stat(lazypath) then
+    vim.fn.system({ "git", "clone", "--filter=blob:none", "--branch=stable", "https://github.com/folke/lazy.nvim.git", lazypath })
+    if vim.v.shell_error ~= 0 then
+      vim.api.nvim_echo({ { "hm: could not fetch the editor plugins (offline?): editing works, the sidebar and tabs need the network once.\n", "WarningMsg" } }, true, {})
+    end
+  end
+  if (vim.uv or vim.loop).fs_stat(lazypath) then
+    vim.opt.rtp:prepend(lazypath)
+    require("lazy").setup({
+      { "folke/tokyonight.nvim", lazy = false, priority = 1000, opts = { style = "night", styles = { comments = { italic = true }, keywords = { italic = false } } },
+        config = function(_, opts) require("tokyonight").setup(opts) vim.cmd.colorscheme("tokyonight-night") end },
+      -- messages and the command line as quiet popups, not a bar that jumps at the bottom
+      { "rcarriga/nvim-notify", lazy = false, opts = { stages = "fade", timeout = 2500, render = "compact", top_down = false } },
+      {
+        "folke/noice.nvim", lazy = false, dependencies = { "MunifTanjim/nui.nvim", "rcarriga/nvim-notify" },
+        opts = {
+          cmdline = { view = "cmdline_popup" },
+          presets = { command_palette = true, long_message_to_split = true, lsp_doc_border = true },
+          lsp = { progress = { enabled = false }, hover = { enabled = false }, signature = { enabled = false } },
+        },
+      },
+      -- the keys that exist, shown when you pause after SPACE: nothing to remember
+      { "folke/which-key.nvim", event = "VeryLazy", opts = { preset = "modern", delay = 350, icons = { mappings = false } } },
+      -- guides for the indentation, and the block the cursor is in: what makes a long YAML file readable
+      { "lukas-reineke/indent-blankline.nvim", main = "ibl", lazy = false,
+        opts = { indent = { char = "\u{258f}" }, scope = { show_start = false, show_end = false, char = "\u{258e}" } } },
+      {
+        "nvim-neo-tree/neo-tree.nvim", branch = "v3.x", lazy = false,
+        dependencies = { "nvim-lua/plenary.nvim", "nvim-tree/nvim-web-devicons", "MunifTanjim/nui.nvim" },
+        opts = {
+          close_if_last_window = true,
+          popup_border_style = "rounded",
+          default_component_configs = { indent = { with_markers = true, with_expanders = true, expander_collapsed = "\u{f054}", expander_expanded = "\u{f078}" }, name = { trailing_slash = false } },
+          window = { width = 36, mappings = { ["<space>"] = "none", ["s"] = "none", ["S"] = "none", ["t"] = "none", ["w"] = "none", ["q"] = function() quit() end } }, -- no keys that open a split or a tab: they break the layout
+          filesystem = {
+            follow_current_file = { enabled = true },
+            filtered_items = { hide_dotfiles = true, hide_gitignored = false },
+            use_libuv_file_watcher = true,
+            components = {
+              -- in the Changes session the top folders are the groups: their own name, count and colour, and everything under them in that colour
+              name = function(config, node, state)
+                local result = require("neo-tree.sources.common.components").name(config, node, state)
+                local rel = meta and relative(node.path or "")
+                local seg = rel and rel:match("^([^/]+)")
+                local g = seg and groups[seg]
+                if g and type(result) == "table" then
+                  result.highlight = g.hl
+                  if rel == seg then result.text = ("%s (%d)"):format(g.label, g.count) end
+                end
+                return result
+              end,
+              -- the icon of the kind (a folder per kind, a file per object) and of each group, in the group's colour
+              icon = function(config, node, state)
+                local result = require("neo-tree.sources.common.components").icon(config, node, state)
+                local rel = meta and relative(node.path or "")
+                if type(result) ~= "table" or not rel then return result end
+                local seg = rel:match("^([^/]+)")
+                local g = seg and groups[seg]
+                if g and rel == seg and GROUP_ICON[seg] then
+                  result.text, result.highlight = GROUP_ICON[seg] .. " ", g.hl
+                elseif g then
+                  local kind = kind_of(rel)
+                  if kind then result.text = KIND_ICON[kind] .. " " end
+                  result.highlight = g.hl
+                end
+                return result
+              end,
+              -- a pencil on the manifests somebody changed by hand, so the tree itself says where to look
+              hm_origin = function(_, node)
+                local rel = meta and relative(node.path or "")
+                local info = rel and meta.files[rel]
+                if info and #(info.handFields or {}) > 0 then return { text = " ✎", highlight = "HmHand" } end
+                return {}
+              end,
+            },
+            renderers = {
+              directory = { { "indent" }, { "icon" }, { "current_filter" }, { "name" } },
+              file = { { "indent" }, { "icon" }, { "name", use_git_status_colors = false }, { "hm_origin" } },
+            },
+          },
+        },
+      },
+      {
+        "akinsho/bufferline.nvim", version = "*", lazy = false, dependencies = "nvim-tree/nvim-web-devicons",
+        opts = { options = {
+          mode = "buffers", always_show_bufferline = true, diagnostics = false, separator_style = "slant",
+          offsets = { { filetype = "neo-tree", text = "  MANIFESTS", highlight = "Directory", separator = true } },
+          indicator = { style = "underline" },
+          modified_icon = "\u{f111}",
+          show_buffer_close_icons = true,
+          max_name_length = 34,
+          -- a tab says what the object is (the icon of its kind) and, with a pencil, that a hand changed it
+          name_formatter = function(buf)
+            local rel = meta and relative(buf.path or "")
+            local info = rel and meta.files[rel]
+            if not info then return buf.name end
+            local icon = KIND_ICON[info.kind:gsub("s$", "")] or KIND_ICON[info.kind] or ""
+            return ("%s  %s%s"):format(icon, info.name, #(info.handFields or {}) > 0 and " \u{f040}" or "")
+          end,
+          close_command = function(n) close_tab(n) end,
+          right_mouse_command = function(n) close_tab(n) end,
+        } },
+      },
+      {
+        "nvim-lualine/lualine.nvim", lazy = false, dependencies = "nvim-tree/nvim-web-devicons",
+        opts = function()
+          -- what the open file is, from the session's own record: kind/name, its release, and whether a hand changed it
+          local function info()
+            local rel = meta and relative(vim.api.nvim_buf_get_name(0))
+            return rel and meta.files[rel]
+          end
+          return {
+            options = { theme = "tokyonight", globalstatus = true, section_separators = { left = "\u{e0b0}", right = "\u{e0b2}" }, component_separators = "" },
+            sections = {
+              lualine_a = { { "mode", icon = "\u{e7a2}" } },
+              lualine_b = { function() local i = info() return i and ("\u{f1b3} " .. i.kind .. "/" .. i.name) or vim.fn.expand("%:t") end },
+              lualine_c = {
+                { function() local i = info() return i and i.release and ("\u{f013} helm " .. i.release) or "" end, color = { fg = "#7aa2f7" } },
+                { function()
+                  local i = info()
+                  if not i then return "" end
+                  if i.source == "hand" then return "\u{f071} no release" end
+                  return #(i.handFields or {}) > 0 and ("\u{f040} " .. #i.handFields .. " by hand") or ""
+                end, color = { fg = "#ff9e64", gui = "bold" } },
+              },
+              lualine_x = {
+                { function()
+                  if not (meta and vim.env.HM_META) then return "" end
+                  if meta.error then return "\u{f071} sync paused: " .. meta.error end
+                  local n = #(meta.stale or {})
+                  if n > 0 then return ("\u{f071} %d changed in the cluster"):format(n) end
+                  return "\u{f111} live " .. os.date("%H:%M:%S", math.floor((meta.syncedAt or 0) / 1000))
+                end, color = function() return { fg = (meta and (meta.error or #(meta.stale or {}) > 0)) and "#e0af68" or "#9ece6a" } end },
+                { "diagnostics", symbols = { error = "\u{f057} ", warn = "\u{f071} " } }, "filetype",
+              },
+              lualine_y = { "progress" },
+              lualine_z = { "location" },
+            },
+          }
+        end,
+      },
+    }, { install = { colorscheme = { "tokyonight-night" } }, checker = { enabled = false }, change_detection = { notify = false } })
+    vim.api.nvim_create_autocmd("VimEnter", {
+      once = true,
+      callback = function()
+        if vim.fn.exists(":Neotree") == 2 and ws and ws ~= "" then
+          -- the Changes session shows every folder open from the first draw: they are marked open before the tree is shown, not opened one by one after
+          if next(groups) then
+            pcall(function()
+              local state = require("neo-tree.sources.manager").get_state("filesystem")
+              state.explicitly_opened_directories = state.explicitly_opened_directories or {}
+              for file in pairs(meta.files) do
+                local dir = file:match("^(.*)/[^/]+$")
+                while dir and dir ~= "" do
+                  state.explicitly_opened_directories[real(ws) .. "/" .. dir] = true
+                  dir = dir:match("^(.*)/[^/]+$")
+                end
+              end
+            end)
+          end
+          vim.cmd("Neotree show left")
+          vim.cmd("wincmd p")
+          vim.defer_fn(function() pcall(open_panels) end, 30)
+        end
+      end,
+    })
+  end
+end
+
+-- ---- side panels, like an IDE's: CHANGES (what a hand changed), OUTLINE (the structure of the file), REVISIONS (the release's history) ----------------
+
+vim.api.nvim_set_hl(0, "HmPanelTitle", { fg = "#7aa2f7", bold = true })
+
+local panels = {}
+
+-- A scratch window in a split. `fill()` returns the lines and, for each line, where Enter goes: { file = relative path, line = n }.
+local function panel(name, place, size, fill)
+  local existing = panels[name]
+  if existing and vim.api.nvim_win_is_valid(existing.win) then return existing end
+  vim.cmd(place)
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(win, buf)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "hm-panel"
+  for _, opt in ipairs({ "number", "relativenumber", "cursorline", "wrap" }) do vim.wo[win][opt] = (opt == "cursorline") end
+  vim.wo[win].signcolumn = "no"
+  vim.wo[win].winfixwidth = true
+  vim.wo[win].winbar = "%#HmPanelTitle# " .. name
+  if size then vim.api.nvim_win_set_width(win, size) end
+  local p = { win = win, buf = buf, targets = {} }
+  panels[name] = p
+  vim.keymap.set("n", "<CR>", function()
+    local t = p.targets[vim.api.nvim_win_get_cursor(0)[1]]
+    if not t then return end
+    vim.cmd("wincmd p")
+    if t.file then vim.cmd("edit " .. vim.fn.fnameescape(ws .. "/" .. t.file)) end
+    if t.line then pcall(vim.api.nvim_win_set_cursor, 0, { t.line, 0 }) end
+  end, { buffer = buf, desc = "go there" })
+  vim.keymap.set("n", "q", function() quit() end, { buffer = buf, desc = "leave" })
+  p.refresh = function()
+    if not vim.api.nvim_buf_is_valid(buf) then return end
+    local lines, targets = fill()
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+    p.targets = targets
+  end
+  p.refresh()
+  return p
+end
+
+local function changes_fill()
+  local lines, targets = {}, {}
+  local total = 0
+  for file, info in pairs(meta and meta.files or {}) do
+    for _, m in ipairs(info.marks or {}) do
+      if m.kind == "hand" then
+        total = total + 1
+        lines[#lines + 1] = ("✎ %s:%d  %s %s"):format(file:gsub("%.yaml$", ""), m.line, m.who, hhmm(m.time))
+        targets[#lines] = { file = file, line = m.line }
+      end
+    end
+  end
+  if total == 0 then lines = { "● nothing changed by hand", "  in this namespace's manifests" } end
+  return lines, targets
+end
+
+local function outline_fill()
+  local lines, targets = {}, {}
+  local buf = vim.fn.bufnr("#") > 0 and vim.fn.bufnr("#") or 0
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" and vim.api.nvim_buf_get_name(b) ~= "" and vim.api.nvim_get_current_buf() ~= b then buf = b end
+  end
+  local cur = vim.api.nvim_get_current_buf()
+  if vim.bo[cur].buftype == "" and vim.api.nvim_buf_get_name(cur) ~= "" then buf = cur end
+  if buf == 0 then return { "(no file)" }, {} end
+  for i, text in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    local indent, dash, key, rest = text:match("^(%s*)(%-?%s*)([%w_%-%./]+):%s*(.*)$")
+    if key and #indent <= 8 and #lines < 250 then
+      local shown = (rest ~= "" and #rest <= 28 and not rest:match("^[|>]")) and ("  " .. rest) or ""
+      lines[#lines + 1] = indent .. (dash ~= "" and "• " or "") .. key .. shown
+      targets[#lines] = { line = i }
+    end
+  end
+  return lines, targets
+end
+
+local function revisions_fill()
+  local lines = {}
+  for _, h in ipairs(meta and meta.history or {}) do
+    local mark = h.status == "deployed" and "●" or (h.status == "failed" and "✖" or "·")
+    lines[#lines + 1] = ("%s %s  %s  %s"):format(mark, tostring(h.revision), h.status, (h.updated or ""):sub(12, 16))
+    lines[#lines + 1] = "    " .. (h.description or ""):sub(1, 60)
+  end
+  if #lines == 0 then lines = { "(no Helm release for these manifests)" } end
+  return lines, {}
+end
+
+open_panels = function()
+  local back = vim.api.nvim_get_current_win()
+  local right = panel("CHANGES", "botright vsplit", 40, changes_fill)
+  panel("REVISIONS", "belowright 10split", nil, revisions_fill)
+  vim.api.nvim_set_current_win(back)
+  -- the outline sits under the sidebar, as in nvim-ide
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "neo-tree" then
+      vim.api.nvim_set_current_win(w)
+      panel("OUTLINE", "belowright 14split", nil, outline_fill)
+      break
+    end
+  end
+  vim.api.nvim_set_current_win(back)
+  vim.api.nvim_create_autocmd({ "BufEnter", "TextChanged", "BufWritePost" }, {
+    callback = function() if panels.OUTLINE then panels.OUTLINE.refresh() end end,
+  })
+end
+
+vim.api.nvim_create_user_command("HmPanels", open_panels, {})
+
+-- ---- what it was, in the file itself -----------------------------------------------------------------------------------------------------
+-- Like an IDE's inline diff: where a field differs from what the data proves it should be (the chart, what `kubectl apply` last sent, or the
+-- previous release revision), the old line shows in red just above the changed one, and the changed line is lit in green. No other page: the
+-- file you edit is the diff. SPACE r puts the block under the cursor back to the red line, SPACE R every block, SPACE d hides the old lines.
+
+local base = vim.env.HM_BASE
+local ins = vim.api.nvim_create_namespace("hm-inline")
+vim.api.nvim_set_hl(0, "HmOldLine", { bg = "#3b1f2a", fg = "#f7768e" })
+vim.api.nvim_set_hl(0, "HmNewLine", { bg = "#1d3326" })
+local shown = true
+local hunks = {} -- buffer -> the hunks last drawn, for the revert keys
+
+local function info_of(buf)
+  local rel = meta and relative(vim.api.nvim_buf_get_name(buf))
+  return rel and meta.files[rel], rel
+end
+
+local function baseline_lines(rel)
+  local f = base and io.open(base .. "/" .. rel, "r")
+  if not f then return nil end
+  local text = f:read("*a")
+  f:close()
+  local lines = vim.split(text, "\n", { plain = true })
+  if lines[#lines] == "" then table.remove(lines) end
+  return lines
+end
+
+vim.api.nvim_set_hl(0, "HmButton", { bg = "#7aa2f7", fg = "#1a1b26", bold = true })
+vim.api.nvim_set_hl(0, "HmSumTitle", { fg = "#7aa2f7", bold = true })
+vim.api.nvim_set_hl(0, "HmSumText", { fg = "#c0caf5" })
+vim.api.nvim_set_hl(0, "HmSumWas", { fg = "#f7768e", bold = true })
+vim.api.nvim_set_hl(0, "HmSumNow", { fg = "#9ece6a", bold = true })
+
+local function when(t)
+  if not t then return "" end
+  local y, mo, d, h, mi = t:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+)")
+  if not y then return "" end
+  local now = os.time()
+  local offset = os.time(os.date("*t", now)) - os.time(os.date("!*t", now))
+  return os.date("%d %b %H:%M", os.time({ year = y, month = mo, day = d, hour = h, min = mi, isdst = false }) + offset)
+end
+
+-- `containers[psp].resources.limits.memory` for a line: the keys above it with less indentation; a list element is named by its `name:`
+local function path_of(lines, row)
+  local indent = #lines[row]:match("^%s*")
+  local parts = { lines[row]:match("^%s*%-?%s*([%w_%-%./]+):") or "" }
+  for r = row - 1, 1, -1 do
+    local i = #lines[r]:match("^%s*")
+    if i < indent or (i == indent and lines[r]:match("^%s*%-")) then
+      local item = lines[r]:match("^%s*%-%s*name:%s*(.-)%s*$")
+      local key = lines[r]:match("^%s*%-?%s*([%w_%-%./]+):")
+      if item and i < indent + 1 then
+        table.insert(parts, 1, "[" .. item .. "]")
+        indent = i + 1 -- the key that owns the list (`containers:`) sits at the same column as its dashes
+      elseif key and i < indent then
+        table.insert(parts, 1, key)
+        indent = i
+      end
+    end
+  end
+  local out = ""
+  for _, p in ipairs(parts) do out = out .. ((p:sub(1, 1) == "[" or out == "") and "" or ".") .. p end
+  out = out:gsub("^spec%.template%.spec%.", ""):gsub("^spec%.", "")
+  return out
+end
+
+local function value_of(line, count)
+  if not line then return "(nothing)" end
+  local v = line:match("^%s*%-?%s*[%w_%-%./]+:%s*(.*)$")
+  if v == "|" or v == "|-" or v == ">" then return ("(a text of %d lines)"):format(count or 0) end
+  return (v and v ~= "") and v or vim.trim(line)
+end
+
+-- Plain words above the file: what it was and what it is, field by field, or why there is nothing to compare.
+local function summary(buf, info, list, old, new)
+  local out = { { { "  WHAT CHANGED IN THIS FILE", "HmSumTitle" } } }
+  local mark1 = (info.marks or {})[1]
+  if info.baseline and list and #list > 0 then
+    for i, h in ipairs(list) do
+      if i > 8 then
+        out[#out + 1] = { { ("  … and %d more"):format(#list - 8), "HmSumText" } }
+        break
+      end
+      local sa, ca, sb, cb = h[1], h[2], h[3], h[4] -- as vim.diff gives them: start and count in the old text, start and count in the new
+      local where = path_of(new, math.max(1, math.min(sb, #new)))
+      local was = ca > 0 and value_of(old[sa], ca - 1) or "(not there)"
+      local now = cb > 0 and value_of(new[sb], cb - 1) or "(removed)"
+      out[#out + 1] = { { "  " .. where .. ":   ", "HmSumText" }, { "was ", "Comment" }, { was, "HmSumWas" }, { "   \u{2192}   now ", "Comment" }, { now, "HmSumNow" } }
+    end
+    out[#out + 1] = { { "  \"was\" comes from " .. info.baseline.label .. ". Nothing else in this file differs from it.", "Comment" } }
+  elseif mark1 and mark1.created and info.source == "hand" then
+    out[#out + 1] = { { ("  Before: it did not exist.   Now: created by %s on %s, and not changed since."):format(mark1.who, when(mark1.time)), "HmSumText" } }
+    out[#out + 1] = { { "  So there is no earlier version to compare with, and nothing here to fix.", "Comment" } }
+  elseif info.source == "release+hand" then
+    out[#out + 1] = { { ("  A hand wrote %s, but the value is the same as the release's: nothing differs from it."):format(table.concat(info.handFields or {}, ", ")), "HmSumText" } }
+    out[#out + 1] = { { "  Nothing to fix.", "Comment" } }
+  elseif info.source == "release" then
+    out[#out + 1] = { { ("  Written by %s; nothing was changed by hand after that.   Nothing to fix."):format(info.release and ("helm release " .. info.release) or "a release"), "HmSumText" } }
+  elseif info.source == "hand" and mark1 then
+    out[#out + 1] = { { ("  Changed by %s on %s after it was created."):format(mark1.who, when(mark1.time)), "HmSumText" } }
+    out[#out + 1] = { { "  No release and no earlier kubectl apply says what it was, so the old value is not known.", "Comment" } }
+  elseif info.source == "hand" then
+    out[#out + 1] = { { "  Applied with kubectl and no release owns it. Nothing says anything different.", "HmSumText" } }
+  else
+    out[#out + 1] = { { "  No difference from what the chart, the last apply or the previous revision say.", "HmSumText" } }
+  end
+  out[#out + 1] = { { "", "Normal" } }
+  -- under the first line: Neovim does not draw virtual lines above the very first line of a window
+  pcall(vim.api.nvim_buf_set_extmark, buf, ins, 0, 0, { virt_lines = out, virt_lines_above = false })
+end
+
+local function inline(buf)
+  vim.api.nvim_buf_clear_namespace(buf, ins, 0, -1)
+  hunks[buf] = nil
+  local info, rel = info_of(buf)
+  if not info then return end
+  local new = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local old = info.baseline and baseline_lines(rel) or nil
+  local list = old and vim.diff(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices", algorithm = "patience" }) or nil
+  vim.b[buf].hm_hunks = list and #list or nil
+  summary(buf, info, list, old, new)
+  pcall(mark, buf)
+  if not shown or not old then return end
+  hunks[buf] = {}
+  for _, h in ipairs(list) do
+    local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+    table.insert(hunks[buf], { sa = sa, ca = ca, sb = sb, cb = cb })
+    local virt = {}
+    for i = sa, sa + ca - 1 do virt[#virt + 1] = { { "  \u{2212} " .. old[i], "HmOldLine" } } end
+    local row = (cb > 0 and sb or sb + 1) - 1 -- a pure removal has no line of its own: it goes under the line before
+    if #virt > 0 then
+      pcall(vim.api.nvim_buf_set_extmark, buf, ins, math.max(row, 0), 0, { virt_lines = virt, virt_lines_above = cb > 0 or sb == 0 })
+    end
+    for r = sb, sb + cb - 1 do
+      pcall(vim.api.nvim_buf_set_extmark, buf, ins, r - 1, 0, { line_hl_group = "HmNewLine", priority = 50 })
+    end
+  end
+end
+
+local function revert(all)
+  local buf = vim.api.nvim_get_current_buf()
+  local list = hunks[buf]
+  if not list or #list == 0 then return vim.notify("Nothing to put back here.", vim.log.levels.INFO) end
+  local _, rel = info_of(buf)
+  local old = baseline_lines(rel)
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local picked = {}
+  for _, h in ipairs(list) do
+    if all or (row >= h.sb and row <= math.max(h.sb + h.cb - 1, h.sb)) then picked[#picked + 1] = h end
+  end
+  if #picked == 0 then return vim.notify("The cursor is not on a changed block.", vim.log.levels.INFO) end
+  table.sort(picked, function(x, y) return x.sb > y.sb end) -- from the bottom, so the lines above keep their numbers
+  for _, h in ipairs(picked) do
+    local back = {}
+    for i = h.sa, h.sa + h.ca - 1 do back[#back + 1] = old[i] end
+    local start = h.cb > 0 and h.sb - 1 or h.sb
+    vim.api.nvim_buf_set_lines(buf, start, start + h.cb, false, back)
+  end
+  inline(buf)
+  mark(buf)
+end
+
+_G.HmRestore = function() vim.schedule(function() revert(true) end) end -- the winbar button
+
+local function toggle_before()
+  shown = not shown
+  inline(vim.api.nvim_get_current_buf())
+end
+
+vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter", "TextChanged", "InsertLeave" }, { callback = function(a) inline(a.buf) end })
+
+-- ---- tabs, quitting, and putting the layout back ------------------------------------------------------------------------------
+
+-- Closing a tab must not close a window: show another buffer (or an empty one) in the windows that show this one, then delete it.
+close_tab = function(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local others = vim.tbl_filter(function(b)
+    return b ~= buf and vim.bo[b].buflisted and vim.bo[b].buftype == "" and vim.api.nvim_buf_get_name(b) ~= ""
+  end, vim.api.nvim_list_bufs())
+  for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+    vim.api.nvim_win_call(w, function()
+      if #others > 0 then vim.api.nvim_win_set_buf(w, others[#others]) else vim.cmd("enew") end
+    end)
+  end
+  if vim.api.nvim_buf_is_valid(buf) and not pcall(vim.api.nvim_buf_delete, buf, {}) then
+    vim.notify("unsaved changes: save with :w, or close and discard with :bd!", vim.log.levels.WARN)
+  end
+end
+
+-- Leaving is one step. The sidebar and the panels are windows too, so a plain :q would close one window and leave the editor (and hm,
+-- which waits for it) running; here q, :q, :wq, :x and ZZ all leave. With unsaved manifests it asks once: save, discard or stay.
+quit = function()
+  local dirty = {}
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.bo[b].modified and vim.bo[b].buftype == "" then dirty[#dirty + 1] = "  " .. vim.fn.fnamemodify(vim.api.nvim_buf_get_name(b), ":t") end
+  end
+  if #dirty == 0 then return vim.cmd("qa") end
+  local choice = vim.fn.confirm(("%d manifest(s) changed and not saved:\n%s"):format(#dirty, table.concat(dirty, "\n")), "&Save and leave\n&Discard and leave\n&Stay", 3)
+  if choice == 1 then vim.cmd("wqa") elseif choice == 2 then vim.cmd("qa!") end
+end
+vim.api.nvim_create_user_command("HmQuit", quit, {})
+vim.cmd([[
+  cnoreabbrev <expr> q  (getcmdtype() ==# ':' && getcmdline() ==# 'q')  ? 'HmQuit' : 'q'
+  cnoreabbrev <expr> wq (getcmdtype() ==# ':' && getcmdline() ==# 'wq') ? 'wqa'    : 'wq'
+  cnoreabbrev <expr> x  (getcmdtype() ==# ':' && getcmdline() ==# 'x')  ? 'wqa'    : 'x'
+  cnoreabbrev <expr> q! (getcmdtype() ==# ':' && getcmdline() ==# 'q!') ? 'qa!'    : 'q!'
+]])
+vim.keymap.set("n", "q", quit, { desc = "leave" }) -- the macro recorder is not what this editor is for
+vim.keymap.set("n", "ZZ", "<cmd>wqa<cr>", { desc = "save everything and leave" })
+vim.keymap.set("n", "ZQ", "<cmd>qa!<cr>", { desc = "discard and leave" })
+
+-- Everything back where it was: one window for the file, the sidebar, the panels.
+local function layout()
+  vim.cmd("only")
+  panels = {}
+  if vim.fn.exists(":Neotree") == 2 then pcall(vim.cmd, "Neotree show left") end
+  vim.cmd("wincmd p")
+  pcall(open_panels)
+end
+vim.api.nvim_create_user_command("HmLayout", layout, {})
+
+-- ---- keys ---------------------------------------------------------------------------------------------------------------------
+
+local map = vim.keymap.set
+map("n", "<leader>e", "<cmd>Neotree toggle<cr>", { desc = "sidebar" })
+map("n", "<Tab>", "<cmd>bnext<cr>", { desc = "next tab" })
+map("n", "<S-Tab>", "<cmd>bprevious<cr>", { desc = "previous tab" })
+map("n", "<leader>x", function() close_tab() end, { desc = "close tab" })
+map("n", "<leader>l", layout, { desc = "put the layout back" })
+map("n", "<leader>d", toggle_before, { desc = "show or hide the old lines" })
+map("n", "<leader>r", function() revert(false) end, { desc = "put this block back to the red line" })
+map("n", "<leader>R", function() revert(true) end, { desc = "put every block back" })
+map({ "n", "i" }, "<C-s>", "<cmd>write<cr>", { desc = "save" })
+map("n", "<leader>w", "<cmd>write<cr>", { desc = "save" })
+map("n", "<leader>q", quit, { desc = "leave" })
+map("n", "<leader>?", function()
+  vim.notify("SPACE e  sidebar\nTab / Shift-Tab  next / previous tab\nRed line = what it was, green = what it is. SPACE r puts a block back, SPACE R all, SPACE d hides the red\nSPACE x  close tab\nSPACE l  put the layout back\nCtrl-s  save\n:wq  save everything and leave: hm shows the diff and asks before it applies\n:q  leave (asks about unsaved files)    :q!  leave, nothing applied", vim.log.levels.INFO)
+end, { desc = "help" })
+
+-- ---- live: the session follows the cluster ----------------------------------------------------------------------------------------------------
+-- hm re-reads the cluster while this editor is open and rewrites the session: files appear, change or disappear, and the record next to it
+-- (HM_META) says so. Here the record is watched; when it changes the open files are re-read (never one with unsaved edits), the tree, the panels
+-- and the bar are redrawn, and what changed is said once. Fix an object in another window and it leaves the Drifted group here by itself.
+
+vim.opt.autoread = true
+local sync = { seq = meta and meta.seq or 0, mtime = nil, files = {} }
+for file in pairs(meta and meta.files or {}) do sync.files[file] = true end
+
+local function refresh_everything(added, removed)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" then
+      local rel = relative(vim.api.nvim_buf_get_name(b))
+      if rel then
+        if not meta.files[rel] and not vim.bo[b].modified then
+          -- it no longer differs from what it should be: its tab goes, so the editor never shows a file that is gone
+          close_tab(b)
+        elseif not vim.bo[b].modified then
+          vim.cmd("silent! checktime " .. b)
+          pcall(inline, b)
+        end
+        if vim.api.nvim_buf_is_valid(b) then pcall(mark, b) end
+      end
+    end
+  end
+  for _, p in pairs(panels) do if p.refresh and vim.api.nvim_win_is_valid(p.win) then pcall(p.refresh) end end
+  pcall(function() require("neo-tree.sources.manager").refresh("filesystem") end)
+  pcall(function() require("lualine").refresh() end)
+  local parts = {}
+  if #added > 0 then parts[#parts + 1] = ("+%d new"):format(#added) end
+  if #removed > 0 then parts[#parts + 1] = ("%d resolved"):format(#removed) end
+  if #parts > 0 then vim.notify("Changes updated: " .. table.concat(parts, ", "), vim.log.levels.INFO) end
+end
+
+local function reload_meta()
+  local path = vim.env.HM_META
+  if not path or path == "" then return end
+  local stat = (vim.uv or vim.loop).fs_stat(path)
+  if not stat then return end
+  local stamp = stat.mtime.sec .. "." .. stat.mtime.nsec
+  if stamp == sync.mtime then return end
+  sync.mtime = stamp
+  local f = io.open(path, "r")
+  if not f then return end
+  local ok, decoded = pcall(vim.json.decode, f:read("*a"))
+  f:close()
+  if not ok or type(decoded) ~= "table" or (decoded.seq or 0) == sync.seq then return end
+  sync.seq = decoded.seq or 0
+  local added, removed, now = {}, {}, {}
+  for file in pairs(decoded.files or {}) do
+    now[file] = true
+    if not sync.files[file] then added[#added + 1] = file end
+  end
+  for file in pairs(sync.files) do if not now[file] then removed[#removed + 1] = file end end
+  sync.files = now
+  -- the tables the rest of this file reads are updated in place
+  for k in pairs(meta) do meta[k] = nil end
+  for k, v in pairs(decoded) do meta[k] = v end
+  for k in pairs(groups) do groups[k] = nil end
+  for _, g in ipairs(meta.groups or {}) do groups[g.dir] = g end
+  vim.defer_fn(function() refresh_everything(added, removed) end, 250) -- hm removes files a moment after it writes the record
+  for _, file in ipairs(meta.stale or {}) do
+    local b = vim.fn.bufnr(real(ws) .. "/" .. file)
+    if b > 0 and vim.bo[b].modified then
+      vim.notify(file:match("([^/]+)$") .. " changed in the cluster after you opened it: save it and hm will refuse if it moved; :e! reloads the cluster's version.", vim.log.levels.WARN)
+    end
+  end
+end
+
+if meta and vim.env.HM_META then
+  local timer = (vim.uv or vim.loop).new_timer()
+  timer:start(1000, 1000, vim.schedule_wrap(function() pcall(reload_meta) end))
+end
+
+local user = vim.fn.stdpath("config") .. "/user.lua"
+if (vim.uv or vim.loop).fs_stat(user) then dofile(user) end
