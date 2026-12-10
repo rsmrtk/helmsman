@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { kubeNodesTable, kubePodsTable } from "./kube-hm"
+import { containersOf, defaultContainer, mergeByTime, whyNoLogs, withProbes, type ContainerInfo, type Tagged } from "./containers"
 
 // The cluster side: everything the pages read comes from kubectl, so hm needs nothing but a kubeconfig and kubectl on
 // the PATH. Every function either returns data or throws kubectl's own first stderr line.
@@ -153,21 +154,58 @@ async function kubeContextsFor(): Promise<
   }))
 }
 
-async function kubeContainersFor(namespace: string, pod: string, context?: string): Promise<{ name: string; image: string }[]> {
-  const out = await kubectl(
-    ["get", "pod", pod, "-n", namespace, "-o", "jsonpath={range .spec.containers[*]}{.name} {.image}\n{end}"],
-    context,
-  )
-  return out
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [name, image] = line.split(/\s+/)
-      return { name: name ?? "?", image: image ?? "?" }
-    })
+async function kubePod(namespace: string, pod: string, context?: string): Promise<any> {
+  return JSON.parse(await kubectl(["get", "pod", pod, "-n", namespace, "-o", "json"], context))
 }
 
+// the containers of a pod from spec.containers, initContainers and ephemeralContainers, each with its state, and the one logs open first
+async function kubeContainersFor(namespace: string, pod: string, context?: string): Promise<(ContainerInfo & { default: boolean })[]> {
+  const obj = await kubePod(namespace, pod, context)
+  const def = defaultContainer(obj)
+  // a running container that is not ready explains itself only in the pod's events (the probe's answer): read them only then
+  const stuck = containersOf(obj).some((c) => c.state === "running" && !c.ready)
+  const events = stuck
+    ? (JSON.parse(await kubectl(["get", "events", "-n", namespace, "--field-selector", `involvedObject.name=${pod},reason=Unhealthy`, "--sort-by=.lastTimestamp", "-o", "json"], context).catch(() => '{"items":[]}')).items as any[])
+    : []
+  return withProbes(containersOf(obj), events).map((c) => ({ ...c, default: c.name === def }))
+}
+
+// Nothing to read: say why (the container's state and last death, the pod's events). `error` is what kubectl said, if it failed.
+async function kubeWhyNoLogs(namespace: string, pod: string, container: string | undefined, context?: string, error?: string): Promise<string> {
+  const obj = await kubePod(namespace, pod, context).catch(() => undefined)
+  const events = obj
+    ? (JSON.parse(await kubectl(["get", "events", "-n", namespace, "--field-selector", `involvedObject.name=${pod}`, "--sort-by=.lastTimestamp", "-o", "json"], context).catch(() => '{"items":[]}')).items as any[])
+    : []
+  return whyNoLogs(obj, container, events, error).join("\n")
+}
+
+// One container's lines as kubectl prints them (with timestamps when they are to be merged).
+function logArgs(q: { namespace: string; pod: string; container: string; previous?: boolean; tail?: number; timestamps?: boolean }) {
+  const args = ["logs", q.pod, "-n", q.namespace, "-c", q.container, "--tail", String(q.tail ?? 400)]
+  if (q.previous) args.push("--previous")
+  if (q.timestamps) args.push("--timestamps")
+  return args
+}
+
+// All containers: one request each, merged by time, every line tagged. A container that has nothing (or cannot be read) is said, not skipped.
+async function kubeLogsAll(namespace: string, pod: string, containers: string[], previous: boolean, tail: number, context?: string): Promise<string> {
+  const parts: Tagged[] = []
+  const notes: string[] = []
+  const empty: string[] = []
+  await Promise.all(
+    containers.map(async (container) => {
+      try {
+        const out = await kubectl(logArgs({ namespace, pod, container, previous, tail, timestamps: true }), context)
+        for (const line of out.split("\n")) if (line) parts.push({ container, line })
+        if (!out.trim()) empty.push(container)
+      } catch (e) {
+        notes.push(`[${container}] ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }),
+  )
+  if (empty.length) notes.push(`(no log lines from: ${empty.sort().join(", ")})`)
+  return [...mergeByTime(parts), ...notes.sort()].join("\n")
+}
 
 // ---- the call surface the pages use: { data } on success, { error } on failure -------------------------------
 
@@ -188,13 +226,13 @@ export const kube = {
   contexts: () => reply(() => kubeContextsFor()),
   containers: (q: { namespace: string; pod: string; context?: string }) => reply(() => kubeContainersFor(q.namespace, q.pod, q.context)),
   diagnose: (q: { namespace: string; pod: string; context?: string }) => reply(async () => ({ text: await kubeDiagnose(q.namespace, q.pod, q.context) })),
-  podLogs: (q: { namespace: string; pod: string; container?: string; previous?: string; tail?: string; context?: string }) =>
-    reply(async () => {
-      const args = ["logs", q.pod, "-n", q.namespace, "--tail", String(q.tail ?? 200)]
-      if (q.container) args.push("-c", q.container)
-      if (q.previous) args.push("--previous")
-      return { text: await kubectl(args, q.context) }
-    }),
+  // logs are always asked of a container: kubectl would otherwise pick one silently (and say so on stderr)
+  podLogs: (q: { namespace: string; pod: string; container: string; previous?: string; tail?: string; context?: string }) =>
+    reply(async () => ({ text: await kubectl(logArgs({ namespace: q.namespace, pod: q.pod, container: q.container, previous: Boolean(q.previous), tail: Number(q.tail ?? 400) }), q.context) })),
+  podLogsAll: (q: { namespace: string; pod: string; containers: string[]; previous?: string; tail?: string; context?: string }) =>
+    reply(async () => ({ text: await kubeLogsAll(q.namespace, q.pod, q.containers, Boolean(q.previous), Number(q.tail ?? 400), q.context) })),
+  whyNoLogs: (q: { namespace: string; pod: string; container?: string; error?: string; context?: string }) =>
+    reply(async () => ({ text: await kubeWhyNoLogs(q.namespace, q.pod, q.container, q.context, q.error) })),
 }
 
 // ---- diagnose: why is this pod unhealthy ------------------------------------------------------------------------
@@ -280,12 +318,13 @@ export async function kubeDiagnose(namespace: string, pod: string, context?: str
 // are cut into whole lines (a partial line waits for its newline). Returns a stop function; `onEnd` fires once when
 // kubectl exits, with kubectl's own first stderr line when it failed.
 export function streamLogs(
-  q: { namespace: string; pod: string; container?: string; tail?: number; context?: string },
+  q: { namespace: string; pod: string; container?: string; tail?: number; context?: string; timestamps?: boolean },
   onLines: (lines: string[]) => void,
   onEnd: (error?: string) => void,
 ): () => void {
   const args = ["logs", "-f", q.pod, "-n", q.namespace, "--tail", String(q.tail ?? 400)]
   if (q.container) args.push("-c", q.container)
+  if (q.timestamps) args.push("--timestamps")
   const child = spawn("kubectl", q.context ? [`--context=${q.context}`, ...args] : args, { stdio: ["ignore", "pipe", "pipe"] })
   let rest = ""
   let err = ""

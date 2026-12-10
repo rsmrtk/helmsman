@@ -2,7 +2,7 @@ import { createSignal, type JSX } from "solid-js"
 import { theme } from "./theme"
 import type { ColorInput } from "@opentui/core"
 import { PAL } from "./model"
-import { click } from "./mouse"
+import { click, hold } from "./mouse"
 
 // The drawing half of the hm browsers : the header with
 // its hotkey menu and logo, the frame, the prompt, the crumbs and the flash
@@ -163,17 +163,17 @@ export function topBorder(input: { width: number; color: ColorInput; title: JSX.
 }
 
 // The line under the page. When a text is wider than the screen it carries the horizontal scrollbar: a thin track and a heavier
-// thumb that says how much of the width shows and where.
+// thumb that says how much of the width shows and where. It cannot be selected, and it stays held while the pointer is down.
 export function bottomBorder(input: { width: number; color: ColorInput; bar?: { start: number; size: number; onPick?: (cell: number) => void } }): JSX.Element {
   if (!input.bar) return <text wrapMode="none" bg={PAL.panel}>{" ".repeat(input.width)}</text>
   const track = Math.max(0, input.width - 2)
   const { start, size } = input.bar
   const pick = input.bar.onPick
   return (
-    <text wrapMode="none" bg={PAL.panel} onMouseDown={(e: any) => pick?.(e.x - 1)} onMouseDrag={(e: any) => pick?.(e.x - 1)}>
+    <text wrapMode="none" bg={PAL.panel} selectable={false} onMouseDown={(e: any) => pick && hold((m) => pick(m.x - 1), e)}>
       <span> </span>
       <span style={{ fg: PAL.border }}>{"─".repeat(start)}</span>
-      <span style={{ fg: PAL.sky, bold: true }}>{"━".repeat(size)}</span>
+      <span style={{ fg: PAL.sky, bold: true }}>{"█".repeat(size)}</span>
       <span style={{ fg: PAL.border }}>{"─".repeat(Math.max(0, track - start - size))}</span>
       <span> </span>
     </text>
@@ -183,12 +183,28 @@ export function bottomBorder(input: { width: number; color: ColorInput; bar?: { 
 // One line of the page. `bar` puts a cell of the vertical scrollbar in the right margin (a thumb or a piece of track), and
 // `onBar` hears a press or a drag in that margin, so the bar can be clicked and dragged.
 export function sideLine(input: { color: ColorInput; children: JSX.Element; background?: ColorInput; bar?: { thumb: boolean }; onBar?: (e: any) => void }): JSX.Element {
+  if (!input.bar) {
+    return (
+      <text wrapMode="none" bg={PAL.panel}>
+        <span> </span>
+        <span style={{ bg: input.background }}>{input.children}</span>
+        <span> </span>
+      </text>
+    )
+  }
+  // The bar is its own text that cannot be selected: a press on a selectable text starts a selection, and then the drag never reaches the bar.
+  // It is three cells wide (the thumb two), and the line gives up the same two cells, so the bar is easy to hit.
+  const onBar = input.onBar
   return (
-    <text wrapMode="none" bg={PAL.panel} onMouseDown={input.onBar} onMouseDrag={input.onBar}>
-      <span> </span>
-      <span style={{ bg: input.background }}>{input.children}</span>
-      {input.bar ? <span style={{ fg: input.bar.thumb ? PAL.sky : PAL.border, bold: input.bar.thumb }}>{input.bar.thumb ? "█" : "│"}</span> : <span> </span>}
-    </text>
+    <box flexDirection="row" height={1} backgroundColor={PAL.panel}>
+      <text wrapMode="none" flexGrow={1} flexShrink={1} flexBasis={0} overflow="hidden" bg={PAL.panel}>
+        <span> </span>
+        <span style={{ bg: input.background }}>{input.children}</span>
+      </text>
+      <text wrapMode="none" width={4} flexShrink={0} selectable={false} bg={PAL.panel} onMouseDown={(e: any) => onBar && hold(onBar, e)}>
+        <span style={{ fg: input.bar.thumb ? PAL.sky : PAL.border, bold: input.bar.thumb }}>{input.bar.thumb ? "  ██" : "   │"}</span>
+      </text>
+    </box>
   )
 }
 

@@ -44,3 +44,11 @@ test("the line is cut on a whole hint, never in the middle of one", () => {
 test("the secret page says its buttons are there", () => {
   expect(text(hintsFor({ type: "text", name: "secretd" }))).toContain("Show click to reveal a value")
 })
+
+import { hintsFor as hintsForLogs } from "./hints"
+test("a logs page names the keys that switch container, previous run and line count", () => {
+  const keys = hintsForLogs({ type: "text", name: "logs", logCtx: {} }).map((h) => h.key)
+  expect(keys).toContain("[ ]")
+  expect(keys).toContain("p")
+  expect(keys).toContain("t")
+})

@@ -4,9 +4,9 @@
 export type Thumb = { start: number; size: number }
 
 // `track` cells for a content of `total` units of which `visible` show, starting at `offset`. No thumb when everything fits.
-export function thumb(total: number, visible: number, offset: number, track: number): Thumb | undefined {
+export function thumb(total: number, visible: number, offset: number, track: number, maxSize = Infinity): Thumb | undefined {
   if (track <= 0 || total <= visible || visible <= 0) return undefined
-  const size = Math.max(1, Math.min(track, Math.round((visible / total) * track)))
+  const size = Math.max(1, Math.min(track, maxSize, Math.round((visible / total) * track)))
   const room = track - size
   const max = total - visible
   const start = room <= 0 ? 0 : Math.max(0, Math.min(room, Math.round((Math.min(Math.max(0, offset), max) / max) * room)))
@@ -14,8 +14,8 @@ export function thumb(total: number, visible: number, offset: number, track: num
 }
 
 // Where a click or drag on the track (cell `cell` of `track`) should put the view: the thumb centres on the pointer.
-export function offsetAt(total: number, visible: number, track: number, cell: number): number {
-  const t = thumb(total, visible, 0, track)
+export function offsetAt(total: number, visible: number, track: number, cell: number, maxSize = Infinity): number {
+  const t = thumb(total, visible, 0, track, maxSize)
   if (!t) return 0
   const room = track - t.size
   if (room <= 0) return 0

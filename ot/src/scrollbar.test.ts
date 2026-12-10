@@ -35,3 +35,9 @@ test("the position in the title is 1-based and ends at the total", () => {
   expect(position(10, 30, 0)).toBe("1-10/10")
   expect(position(0, 30, 0)).toBe("")
 })
+
+test("a capped thumb stays short and still reaches both ends", () => {
+  expect(thumb(1000, 500, 0, 100, 8)).toEqual({ start: 0, size: 8 })
+  expect(thumb(1000, 500, 500, 100, 8)).toEqual({ start: 92, size: 8 })
+  expect(offsetAt(1000, 500, 100, 99, 8)).toBe(500)
+})

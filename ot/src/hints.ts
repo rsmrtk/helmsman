@@ -11,16 +11,17 @@ const ENTER: Record<string, string> = {
 }
 const SYNTHETIC = new Set(["home", "nshome", "category", "clusterwide"])
 
-export function hintsFor(view: { type: string; kind?: string; name?: string }, opts: { readOnly?: boolean; selecting?: boolean; wide?: boolean } = {}): Hint[] {
+export function hintsFor(view: { type: string; kind?: string; name?: string; logCtx?: unknown }, opts: { readOnly?: boolean; selecting?: boolean; wide?: boolean } = {}): Hint[] {
   const back: Hint = { key: "esc", desc: "back" }
   const more: Hint = { key: "?", desc: "all keys" }
   if (view.type === "text") {
     const text: Hint[] = [{ key: "↑↓", desc: "scroll" }, { key: "←→", desc: "sideways" }, { key: "g G", desc: "top, bottom" }, { key: "/", desc: "filter" }, { key: "c", desc: opts.selecting ? "copy selection" : "copy all" }, { key: "w", desc: "wrap" }]
+    if (view.logCtx) return [{ key: "[ ]", desc: "container" }, { key: "p", desc: "previous run" }, { key: "t", desc: "lines" }, { key: "r", desc: "raw json" }, { key: "C", desc: "containers" }, { key: "↑↓", desc: "scroll" }, { key: "/", desc: "filter" }, { key: "c", desc: opts.selecting ? "copy selection" : "copy all" }, back]
     if (view.name === "secretd") return [{ key: "Show", desc: "click to reveal a value, Hide to hide it" }, { key: "x", desc: "all values (from the list)" }, { key: "↑↓", desc: "scroll" }, back]
     if (view.name === "triage") return [{ key: "↑↓", desc: "pick a problem" }, { key: "enter", desc: "open it" }, { key: "l", desc: "logs" }, { key: "e", desc: "events" }, { key: "d", desc: "describe" }, { key: "m", desc: "worth knowing" }, back]
     return [...text, back]
   }
-  if (view.type === "containers") return [{ key: "enter", desc: "logs" }, { key: "l", desc: "logs" }, { key: "L", desc: "previous logs" }, { key: "/", desc: "filter" }, back]
+  if (view.type === "containers") return [{ key: "enter", desc: "logs of this container" }, { key: "L", desc: "previous run" }, { key: "/", desc: "filter" }, back]
   if (view.type === "xray") return [{ key: "enter", desc: "fold" }, { key: "d", desc: "describe" }, { key: "l", desc: "logs" }, back, more]
   if (view.type !== "table") return [back, more]
   const kind = view.kind ?? ""

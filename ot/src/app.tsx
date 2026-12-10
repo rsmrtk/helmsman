@@ -31,7 +31,9 @@ import { Brain } from "./brain"
 import { Confirm, type ConfirmProps } from "./confirm"
 import { openStore, type Incident, type Severity, type Status, type Store } from "./incidents"
 import { headerChip, incidentLines, incidentsLines, incidentId } from "./incident-view"
-import { click } from "./mouse"
+import { captureBars, click, drag, release } from "./mouse"
+import { ALL, containersTable, mergeByTime, tagOf, type Tagged } from "./containers"
+import { formatLogLine, levelOf } from "./logfmt"
 import { groupItems, nodeSummary, primaryOf, ref, relations, scoped, trace, type Items, type Rel } from "./graph"
 import { categoryTable, CATEGORIES, clusterWideTable, decorate, DECORATED, homeTable, nsHomeTable, SYNTHETIC, titleOfKind } from "./pages"
 import { applyColumns, kindOfGvr, loadAliases, loadHotkeys, loadViews, viewFor } from "./userconfig"
@@ -111,7 +113,9 @@ type View =
       fetch: () => Promise<string>
       follow: boolean
       /** live logs: `kubectl logs -f` feeds the text as it arrives */
-      stream?: { namespace: string; pod: string; container?: string; context?: string }
+      stream?: { namespace: string; pod: string; container?: string; containers?: string[]; tail?: number; context?: string }
+      /** a logs page: which container (or ALL), the names that can be switched to, previous run or live, how many lines */
+      logCtx?: { ns: string; pod: string; names: string[]; current: string; previous: boolean; tail: number }
       filter: string
     }
   | { type: "xray"; kind: string; ns?: string; filter: string; selKey?: string }
@@ -166,6 +170,7 @@ export function App(props: { start?: string } = {}) {
   const [secretPage, setSecretPage] = createSignal<{ ns: string; name: string } | undefined>()
   const [shown, setShown] = createSignal<Record<string, string>>({})
   let secretData: Record<string, string> | undefined
+  const [rawLogs, setRawLogs] = createSignal(false) // logs as the container wrote them, not as read
   const [hscroll, setHscroll] = createSignal(0) // columns a text page is scrolled to the right
   const [wrap, setWrap] = createSignal(false)
   // xray: the tree, which nodes are folded, and whether the next load is the first (it picks the initial folds)
@@ -384,10 +389,7 @@ export function App(props: { start?: string } = {}) {
         const list = await sdk.client.experimental.kube.containers({ namespace: v.ns, pod: v.pod, ...withCluster() })
         if (key !== loadKey()) return
         if (!list.data) throw new Error(String((list.error as any)?.message ?? "could not list containers"))
-        setTable({
-          columns: ["NAME", "IMAGE"],
-          rows: list.data.map((item) => ({ name: item.name, cells: [item.name, item.image] })),
-        })
+        setTable(containersTable(list.data))
         setLoadError(undefined)
         return
       }
@@ -549,38 +551,83 @@ export function App(props: { start?: string } = {}) {
       const MAX = 5000
       let buffer: string[] = []
       let pending: string[] = []
+      let tagged: (Tagged & { at: number })[] = [] // all containers: lines wait here to be merged by their time
+      let firstFlush = true
       let ended: string | undefined
+      let why = "" // nothing to read: the container's state and the pod's events say why
       let timer: ReturnType<typeof setTimeout> | undefined
       setText("")
       setScroll(Number.MAX_SAFE_INTEGER)
       setLive("live")
       const paint = () => {
         timer = undefined
+        if (tagged.length) {
+          // the first lines (the tail of every container) go out together; after that a line waits a second for the others' lines of the
+          // same moment, so the containers interleave by their own time and not by who was read first
+          const cut = firstFlush ? Infinity : Date.now() - 1000
+          const ready = tagged.filter((t) => t.at <= cut)
+          tagged = tagged.filter((t) => t.at > cut)
+          if (ready.length) {
+            pending.push(...mergeByTime(ready))
+            firstFlush = false
+          }
+          if (tagged.length) later()
+        }
         if (pending.length) {
           buffer = buffer.concat(pending)
           if (buffer.length > MAX) buffer = buffer.slice(buffer.length - MAX)
           pending = []
         }
-        setText(buffer.length ? buffer.join("\n") : ended ? "(no log lines)" : "(waiting for log lines…)")
+        setText(buffer.length ? buffer.join("\n") : [ended ? "(no log lines)" : "(waiting for log lines…)", ...(why ? ["", why] : [])].join("\n"))
       }
       const later = () => timer ?? (timer = setTimeout(paint, 100))
-      const stop = streamLogs(
-        v.stream,
-        (more) => {
-          pending.push(...more)
-          later()
-        },
-        (error) => {
-          setLive("ended")
-          if (error) {
-            ended = error
-            pending.push(`— ${error}`)
-          } else pending.push("— stream ended (the container stopped or the pod was deleted)")
-          later()
-        },
-      )
+      const explainEmpty = (error?: string) => {
+        if (buffer.length || pending.length || tagged.length || why) return
+        void sdk.client.experimental.kube
+          .whyNoLogs({ namespace: v.stream!.namespace, pod: v.stream!.pod, ...(v.stream!.container ? { container: v.stream!.container } : {}), ...(error ? { error } : {}), ...withCluster() })
+          .then((r) => {
+            if (r.data?.text && !buffer.length) {
+              why = r.data.text
+              later()
+            }
+          })
+      }
+      const quiet = setTimeout(() => explainEmpty(), 2500) // a container that waits or never started says nothing: say why
+      const names = v.stream.containers
+      const onEnd = (container?: string) => (error?: string) => {
+        if (!names || container === names[names.length - 1]) setLive("ended")
+        if (error) {
+          ended = error
+          pending.push(`— ${container ? container + ": " : ""}${error}`)
+        } else if (!names) pending.push("— stream ended (the container stopped or the pod was deleted)")
+        explainEmpty(error)
+        later()
+      }
+      const stops = names
+        ? names.map((container) =>
+            streamLogs(
+              { ...v.stream!, container, timestamps: true },
+              (more) => {
+                tagged.push(...more.map((line) => ({ container, line, at: Date.now() })))
+                later()
+              },
+              onEnd(container),
+            ),
+          )
+        : [
+            streamLogs(
+              v.stream,
+              (more) => {
+                pending.push(...more)
+                later()
+              },
+              onEnd(),
+            ),
+          ]
+      const stop = () => stops.forEach((fn) => fn())
       onCleanup(() => {
         stop()
+        clearTimeout(quiet)
         if (timer) clearTimeout(timer)
       })
     }),
@@ -592,6 +639,7 @@ export function App(props: { start?: string } = {}) {
   let beat = 0
   // problems with the rules, or a record that cannot be kept, are said once at the start rather than found out at the worst moment
   onMount(() => {
+    captureBars(renderer)
     refreshActive()
     if (props.start) queueMicrotask(() => runCommand(props.start!))
     const problems = (policy as unknown as { problems?: string[] }).problems ?? []
@@ -674,13 +722,16 @@ export function App(props: { start?: string } = {}) {
   const bodyRows = () => {
     const v = view().type
     const base = dimensions().height - 12
-    return Math.max(1, v === "text" || v === "help" || v === "xray" || v === "pulse" ? base + 1 : base)
+    // a text page keeps one empty row under its scrollbar, so a press on the bar cannot land on the path below it
+    return Math.max(1, v === "help" || v === "xray" || v === "pulse" ? base + 1 : base)
   }
 
   const lines = createMemo(() => {
     const body = text() ?? ""
     let all = body.replace(/\n+$/, "").split("\n")
     const v = view()
+    // a structured log line reads as time, level, what happened and the rest; j shows the raw JSON again
+    if (v.type === "text" && v.logCtx && !rawLogs()) all = all.map(formatLogLine)
     if (v.type === "text" && v.filter) {
       const needle = v.filter.toLowerCase()
       all = all.filter((line) => line.toLowerCase().includes(needle))
@@ -766,8 +817,8 @@ export function App(props: { start?: string } = {}) {
 
   const rowNs = (row: Row) => row.ns ?? (effNs() === "all" ? undefined : effNs())
 
-  const openText = (name: string, title: string, fetch: () => Promise<string>, follow = false, stream?: { namespace: string; pod: string; container?: string; context?: string }) =>
-    push({ type: "text", name, title, fetch, follow, ...(stream ? { stream } : {}), filter: "" })
+  const openText = (name: string, title: string, fetch: () => Promise<string>, follow = false, stream?: Extract<View, { type: "text" }>["stream"], logCtx?: Extract<View, { type: "text" }>["logCtx"]) =>
+    push({ type: "text", name, title, fetch, follow, ...(stream ? { stream } : {}), ...(logCtx ? { logCtx } : {}), filter: "" })
 
   const describe = (kind: string, row: Row) => {
     const forNs = rowNs(row)
@@ -1077,7 +1128,7 @@ export function App(props: { start?: string } = {}) {
       const raw = await kubectl(["get", "pod", row.name, "-n", forNs, "-o", "json"], cluster() || undefined)
       const pod = JSON.parse(raw)
       const seen = new Set<number>()
-      for (const container of pod.spec?.containers ?? [])
+      for (const container of [...(pod.spec?.containers ?? []), ...(pod.spec?.initContainers ?? []).filter((c: any) => c.restartPolicy === "Always")]) // a sidecar serves ports too
         for (const port of container.ports ?? []) {
           if ((port.protocol ?? "TCP") !== "TCP" || seen.has(port.containerPort)) continue
           seen.add(port.containerPort)
@@ -1220,27 +1271,58 @@ export function App(props: { start?: string } = {}) {
     )
   }
 
-  const logs = (forNs: string, pod: string, container: string | undefined, previous: boolean) =>
+  // Logs belong to a container: the one asked for, else the pod's default (the default-container annotation, else the first of spec.containers).
+  // ALL merges every container by time. The request always names the container, so kubectl never picks one silently.
+  const LOG_TAILS = [100, 400, 2000]
+  const logs = async (forNs: string, pod: string, container: string | undefined, previous: boolean, tail = 400) => {
+    const list = await sdk.client.experimental.kube.containers({ namespace: forNs, pod, ...withCluster() }).then((r) => r.data ?? [], () => [])
+    const names = list.map((c) => c.name)
+    const current = container ?? list.find((c) => c.default)?.name ?? names[0]
+    if (!current) return say(`No container found in ${pod}`, true)
+    const merged = current === ALL
+    // the lines of init containers that are done and of ephemeral ones are readable too, so all of them are offered
+    const explainWhy = async (error?: string, c?: string) => {
+      const why = await sdk.client.experimental.kube.whyNoLogs({ namespace: forNs, pod, ...(c ? { container: c } : {}), ...(error ? { error } : {}), ...withCluster() }).then((r) => r.data?.text ?? "", () => "")
+      return why
+    }
     openText(
       previous ? "logs previous" : "logs",
-      `logs(${forNs}/${pod}${container ? ":" + container : ""})`,
-      () =>
-        sdk.client.experimental.kube
-          .podLogs({ namespace: forNs, pod, tail: "400", ...(container ? { container } : {}), ...(previous ? { previous: "true" } : {}), ...withCluster() } as any)
-          .then((r) => (r.data?.text ?? String((r.error as any)?.message ?? ""))),
+      `logs(${forNs}/${pod}${merged ? ", all containers" : ":" + current}${previous ? ", previous" : ""})`,
+      async () => {
+        const r = merged
+          ? await sdk.client.experimental.kube.podLogsAll({ namespace: forNs, pod, containers: names, tail: String(tail), ...(previous ? { previous: "true" } : {}), ...withCluster() } as any)
+          : await sdk.client.experimental.kube.podLogs({ namespace: forNs, pod, container: current, tail: String(tail), ...(previous ? { previous: "true" } : {}), ...withCluster() } as any)
+        const text = r.data?.text ?? ""
+        const useful = merged ? text.split("\n").some((l) => /^\[[^\]]+\] \d\d:\d\d:\d\d/.test(l)) : Boolean(text.trim())
+        if (useful) return text
+        const error = r.error ? String((r.error as any).message ?? r.error) : undefined
+        return [text.trim(), await explainWhy(error, merged ? undefined : current)].filter(Boolean).join("\n\n") || "(no log lines)"
+      },
       !previous,
-      previous ? undefined : { namespace: forNs, pod, ...(container ? { container } : {}), ...withCluster() },
+      previous ? undefined : { namespace: forNs, pod, ...(merged ? { containers: names } : { container: current }), tail, ...withCluster() },
+      { ns: forNs, pod, names, current, previous, tail },
     )
+  }
 
+  // [ and ] go to the next and the previous container (ALL last), p toggles the run before the last restart, t cycles how many lines.
+  const switchLogs = (change: { step?: number; previous?: boolean; tail?: boolean }) => {
+    const v = view()
+    if (v.type !== "text" || !v.logCtx) return
+    const c = v.logCtx
+    const order = c.names.length > 1 ? [...c.names, ALL] : c.names
+    const at = Math.max(0, order.indexOf(c.current))
+    const next = change.step ? order[(at + change.step + order.length) % order.length]! : c.current
+    const previous = change.previous ? !c.previous : c.previous
+    const tail = change.tail ? LOG_TAILS[(LOG_TAILS.indexOf(c.tail) + 1) % LOG_TAILS.length]! : c.tail
+    back()
+    void logs(c.ns, c.pod, next, previous, tail)
+  }
+
+  // A pod has no logs of its own: its containers do. One container opens at once (the default one); the pod's page of containers is one key away.
   const podLogs = async (row: Row, previous: boolean) => {
     const forNs = rowNs(row)
     if (!forNs) return say("Select a pod in a namespace first.", true)
-    const list = await sdk.client.experimental.kube.containers({ namespace: forNs, pod: row.name, ...withCluster() }).then((r) => r.data ?? [], () => [])
-    if (list.length > 1) {
-      say("This pod has several containers — pick one.")
-      return push({ type: "containers", ns: forNs, pod: row.name, filter: "" })
-    }
-    logs(forNs, row.name, undefined, previous)
+    void logs(forNs, row.name, undefined, previous)
   }
 
   // Points the screen at one cluster. Namespace goes back to "all": a namespace
@@ -1428,7 +1510,7 @@ export function App(props: { start?: string } = {}) {
       return push({ type: "table", kind: "home", label: "cluster", filter: "" })
     }
     if (v.type === "resources") return openKind(row.name)
-    if (v.type === "containers") return logs(v.ns, v.pod, row.name, false)
+    if (v.type === "containers") return void logs(v.ns, v.pod, row.name, false)
     if (v.type !== "table") return
     // The pages above the lists: cluster, namespace, category. The namespace comes before the node: a node is a separate branch.
     switch (v.kind) {
@@ -2258,7 +2340,7 @@ export function App(props: { start?: string } = {}) {
     if (evt.ctrl && name === "a") return push({ type: "resources" })
     if (evt.ctrl && name === "r") return void fetchTable(v, loadKey())
     if (evt.ctrl && name === "b") return bookmarkHere()
-    if (name === "q" && !evt.ctrl) return back()
+    if (name === "q" && !evt.ctrl) return store.stack.length > 1 ? back() : undefined // at the root q does nothing, :qa quits
     if (seq === "!") return triageScreen() // the problems, from anywhere
 
     // plugin shortcuts come first: a plugin that binds a key means it
@@ -2285,8 +2367,8 @@ export function App(props: { start?: string } = {}) {
         if (seq === "d") return describe(n.kind, row)
         if (seq === "y" && n.kind !== "secrets") return yaml(n.kind, row)
         if (n.kind === "pods" || n.kind === "container") {
-          if (seq === "l") return n.kind === "container" ? logs(row.ns ?? effNs(), row.name, n.name, false) : void podLogs(row, false)
-          if (seq === "L") return n.kind === "container" ? logs(row.ns ?? effNs(), row.name, n.name, true) : void podLogs(row, true)
+          if (seq === "l") return n.kind === "container" ? void logs(row.ns ?? effNs(), row.name, n.name, false) : void podLogs(row, false)
+          if (seq === "L") return n.kind === "container" ? void logs(row.ns ?? effNs(), row.name, n.name, true) : void podLogs(row, true)
         }
         if (n.kind === "pods") {
           if (seq === "x") return diagnose(row)
@@ -2407,8 +2489,19 @@ export function App(props: { start?: string } = {}) {
       }
     }
     if (v.type === "containers") {
-      if (seq === "l" && row) return logs(v.ns, v.pod, row.name, false)
-      if (seq === "L" && row) return logs(v.ns, v.pod, row.name, true)
+      if (seq === "l" && row) return void logs(v.ns, v.pod, row.name, false)
+      if (seq === "L" && row) return void logs(v.ns, v.pod, row.name, true)
+    }
+    if (v.type === "text" && v.logCtx) {
+      if (seq === "]") return switchLogs({ step: 1 })
+      if (seq === "[") return switchLogs({ step: -1 })
+      if (seq === "p") return switchLogs({ previous: true })
+      if (seq === "t") return switchLogs({ tail: true })
+      if (seq === "C") return back() // the pod's containers: state, restarts, why
+      if (seq === "r") {
+        setRawLogs((value) => !value)
+        return say(rawLogs() ? "Raw lines" : "Structured lines read as text")
+      }
     }
     if (v.type === "text" && seq === "c") {
       // what is selected with the mouse, or the whole text when nothing is
@@ -2530,13 +2623,14 @@ export function App(props: { start?: string } = {}) {
 
   const topBorder = (): JSX.Element => chromeTopBorder({ width: CW(), color: frameColor(), title: frameTitle(), titleLength: titleLength() })
 
-  const viewportCols = () => Math.max(10, inner() - 2)
+  const viewportCols = () => Math.max(10, inner() - 4) // the line gives two cells to the scrollbar
   const widest = createMemo(() => lines().reduce((m, l) => Math.max(m, l.length), 0))
   const maxH = () => Math.max(0, widest() - viewportCols())
+  const H_THUMB = 8 // the horizontal thumb is a short grip, not a block as long as the share of the line that shows
   const hbar = () => {
     if (view().type !== "text" || wrap()) return undefined
-    const t = thumb(widest(), viewportCols(), hscroll(), Math.max(0, CW() - 2))
-    return t ? { ...t, onPick: (cell: number) => setHscroll(offsetAt(widest(), viewportCols(), Math.max(0, CW() - 2), cell)) } : undefined
+    const t = thumb(widest(), viewportCols(), hscroll(), Math.max(0, CW() - 2), H_THUMB)
+    return t ? { ...t, onPick: (cell: number) => setHscroll(offsetAt(widest(), viewportCols(), Math.max(0, CW() - 2), cell, H_THUMB)) } : undefined
   }
   const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: CW(), color: frameColor(), bar: hbar() })
 
@@ -2632,8 +2726,7 @@ export function App(props: { start?: string } = {}) {
 
   // A press or drag in the right margin of a text page moves the vertical scrollbar; anywhere else it is left to text selection.
   const pickRow = (e: any) => {
-    if (view().type !== "text" || e.x < W() - 3) return
-    e.preventDefault?.()
+    if (view().type !== "text") return
     const visible = bodyRows()
     setScroll(offsetAt(lines().length, visible, visible, e.y - (HEADER_ROWS + 1)))
   }
@@ -2749,6 +2842,11 @@ export function App(props: { start?: string } = {}) {
     return { kind: t.kind, row: { ns: a, name: b!, cells: [] } }
   }
 
+  const containerColor = (name: string, names: string[]) => {
+    const palette = [PAL.aqua, PAL.navajo, PAL.purple, PAL.darkOrange, PAL.dodger, PAL.orangeRed]
+    return palette[Math.max(0, names.indexOf(name)) % palette.length]!
+  }
+
   // One line of a text page. The page scrolls sideways by `hscroll` columns (a long log line is not cut off, it is reached), and the
   // right margin carries the vertical scrollbar: a thumb where the window is, a thin track elsewhere.
   const textLine = (line: string, index = 0): JSX.Element => {
@@ -2793,7 +2891,22 @@ export function App(props: { start?: string } = {}) {
       const fg = t.startsWith("✖") ? PAL.orangeRed : t.startsWith("!") ? PAL.darkOrange : t.startsWith("✓") ? PAL.navajo : t.startsWith("·") || /^POP-\d+/.test(t) ? PAL.slate : /^[A-Z][A-Z ]+(\s|$)/.test(line) && !line.startsWith(" ") ? PAL.aqua : line.startsWith("  ") && !line.startsWith("   ") ? PAL.white : PAL.sky
       return sideLine(<span style={{ fg, bold: !line.startsWith(" ") }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
     }
-    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: PAL.sky }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
+    // all containers: the name of the container a line came from has its own colour, the same one every time
+    const level = v.type === "text" && v.logCtx ? levelOf(line) : undefined
+    const levelColor = level === "ERROR" ? PAL.orangeRed : level === "WARN" ? PAL.darkOrange : level === "DEBUG" ? PAL.slate : PAL.sky
+    const from = v.type === "text" && v.logCtx?.current === ALL && hs === 0 ? tagOf(line) : undefined
+    if (from) {
+      const tag = `[${from}]`
+      return sideLine(
+        <>
+          <span style={{ fg: containerColor(from, (v as Extract<View, { type: "text" }>).logCtx!.names), bold: true }}>{" " + tag}</span>
+          <span style={{ fg: levelColor }}>{pad(line.slice(tag.length), inner() - tag.length - 1)}</span>
+        </>,
+        undefined,
+        bar,
+      )
+    }
+    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: levelColor }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
     // Clip across segments so a long line never pushes the frame's edge out.
     let room = inner() - 1
     const parts = yamlSegments(line.slice(hs)).flatMap((segment) => {
@@ -3310,7 +3423,9 @@ export function App(props: { start?: string } = {}) {
       height={dimensions().height}
       backgroundColor={PAL.bg}
       onMouseScroll={wheel}
+      onMouseDrag={drag}
       onMouseUp={() => {
+        release()
         // letting go of a selection copies it, as a terminal does; esc clears it
         const picked = renderer.hasSelection ? renderer.getSelection()?.getSelectedText() : ""
         if (picked && picked.trim()) copy(picked, "Selection")
@@ -3354,6 +3469,9 @@ export function App(props: { start?: string } = {}) {
         </Match>
       </Switch>
       {bottomBorder()}
+      <Show when={view().type === "text"}>
+        <text wrapMode="none" selectable={false}>{" "}</text>
+      </Show>
       </box>
       {crumbs()}
       {flashLine()}

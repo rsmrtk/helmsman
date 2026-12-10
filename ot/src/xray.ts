@@ -2,6 +2,8 @@
 // containers, with the config maps, secrets, claims and service account a pod refers to hanging off it. Built from the
 // JSON kubectl already gives, so it needs nothing the other screens do not.
 
+import { containerProblem, containersOf, kindLabel } from "./containers"
+
 export type XStatus = "ok" | "warn" | "toast" | "completed" | "none"
 export type XNode = { id: string; kind: string; name: string; ns?: string; status: XStatus; info: string; ref?: boolean; owner?: string; children: XNode[] }
 export type XItems = Record<string, any[]> // by plural kind: pods, deployments, ...
@@ -42,14 +44,13 @@ function podNode(pod: any): XNode {
   const ns = pod.metadata.namespace
   const { status, info } = podStatus(pod)
   const n = node("pods", pod.metadata.name, ns, status, info)
-  const states: any[] = pod.status?.containerStatuses ?? []
-  for (const c of pod.spec?.containers ?? []) {
-    const st = states.find((s) => s.name === c.name)
-    const reason = st?.state?.waiting?.reason ?? st?.state?.terminated?.reason
-    const cs: XStatus = st?.ready ? "ok" : st?.state?.terminated?.reason === "Completed" ? "completed" : "toast"
-    n.children.push({ ...node("container", c.name, ns, cs, `${shortImage(c.image ?? "")}${reason ? `  ${reason}` : ""}`), owner: pod.metadata.name })
+  // every container the pod has (init, sidecar, ordinary, ephemeral), each with what it is doing; logs open from any of them
+  for (const c of containersOf(pod)) {
+    const problem = containerProblem(c)
+    const cs: XStatus = problem === "error" ? "toast" : problem === "warn" ? "warn" : c.state === "terminated" && c.reason === "Completed" ? "completed" : c.ready || c.state === "running" ? "ok" : "toast"
+    const info = [kindLabel(c.kind), shortImage(c.image), c.reason, c.restarts ? `restarts ${c.restarts}` : ""].filter(Boolean).join("  ")
+    n.children.push({ ...node("container", c.name, ns, cs, info), owner: pod.metadata.name })
   }
-  for (const c of pod.spec?.initContainers ?? []) n.children.push(node("container", c.name, ns, "completed", `init  ${shortImage(c.image ?? "")}`))
   const refs = new Map<string, XNode>()
   const ref = (kind: string, name?: string) => name && !refs.has(`${kind}/${name}`) && refs.set(`${kind}/${name}`, node(kind, name, ns, "none", "", true))
   if (pod.spec?.serviceAccountName) ref("serviceaccounts", pod.spec.serviceAccountName)

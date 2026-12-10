@@ -234,6 +234,15 @@ sits on the right (a thumb that you can click and drag) and, when something is w
 title shows which lines are on screen (`76-100/100`). Drag with the mouse to select; letting go copies the selection, `c` copies the
 selection (or all of it when nothing is selected) and the first `esc` lets go of it.
 
+**Logs belong to a container, not to a pod.** A pod opens on its containers: init, sidecar (an init with `restartPolicy: Always`),
+ordinary and ephemeral, each with state, ready, restarts, why it last ended and, when it runs but is not ready, the probe's answer from the
+pod's events; a crash loop or an OOM kill makes the row red. Enter on a container opens its logs; `l` on a pod opens the default container
+(the `kubectl.kubernetes.io/default-container` annotation, else the first of `spec.containers`). In the log, `[` `]` switch container (the last
+stop is **All containers**: one request each, merged by time, every line prefixed and coloured by its container), `p` toggles the run before
+the last restart, `t` cycles 100, 400 and 2000 lines, `r` shows raw JSON (structured lines read as `time LEVEL what key=value` and are coloured
+by level), `C` goes back to the containers. When there is nothing to read hm says why (kubectl's answer, the container's state, the pod's events).
+`q` goes back one page and does nothing on the first page; `:qa` quits.
+
 The bottom line shows the keys of the page you are on, with what Enter does here. The header shows what is wrong on every page
 (`✖` users feel it, `▲` degraded, `· n cleared` recently); `!` opens it from anywhere. On the problems page the cursor moves over the
 findings: Enter opens the object, `l` its logs, `e` its events, `d` describes it.
