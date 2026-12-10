@@ -29,7 +29,7 @@ export function hintsFor(view: { type: string; kind?: string; name?: string; log
   if (SYNTHETIC.has(kind)) return [{ key: "enter", desc: "open" }, back, more]
   const rw = opts.readOnly ? " (:rw)" : ""
   const out: Hint[] = [{ key: "enter", desc: ENTER[kind] ?? "describe" }, { key: "space", desc: "relations" }]
-  if (["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers"].includes(kind)) out.push({ key: "o", desc: "who changed it" })
+  if (["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers", "roles", "rolebindings", "serviceaccounts", "persistentvolumeclaims", "clusterroles", "clusterrolebindings"].includes(kind)) out.push({ key: "o", desc: "who changed it" }, { key: "A", desc: "audit log" })
   if (kind === "deployments") out.push({ key: "s", desc: "scale" + rw }, { key: "r", desc: "restart" + rw }, { key: "u", desc: "undo" + rw }, { key: "l", desc: "logs" })
   else if (kind === "statefulsets") out.push({ key: "s", desc: "scale" + rw }, { key: "r", desc: "restart" + rw })
   else if (kind === "daemonsets") out.push({ key: "r", desc: "restart" + rw })

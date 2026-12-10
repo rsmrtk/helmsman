@@ -121,3 +121,27 @@ test("differences are found by path, lists matched by name", () => {
   expect(diffLeaves({ a: [{ name: "x", v: 1 }, { name: "y", v: 2 }] }, { a: [{ name: "y", v: 3 }, { name: "x", v: 1 }] })).toEqual([{ path: "a[name=y].v", a: 2, b: 3 }])
   expect(diffLeaves({ k: 1 }, { k: 1 })).toEqual([])
 })
+
+import { restoredPaths } from "./ws"
+test("only a field the edit puts back to the chart's value counts as restored: not one still changed, not one that never differed", () => {
+  const edit = (memory: string, type: string) => ({ spec: { strategy: { type }, template: { spec: { containers: [{ name: "psp", resources: { limits: { memory } } }] } } } })
+  expect(restoredPaths(hand, edit("128Mi", "Recreate"), chartObj)).toEqual(["spec.template.spec.containers[name=psp].resources.limits.memory"]) // memory put back, strategy left as it is
+  expect(restoredPaths(hand, edit("128Mi", "RollingUpdate"), chartObj)).toHaveLength(2)
+  expect(restoredPaths(hand, edit("64Mi", "Recreate"), chartObj)).toEqual([]) // nothing put back
+  expect(restoredPaths(hand, edit("128Mi", "Recreate"), undefined as any)).toEqual([])
+})
+
+import { comparableWith } from "./ws"
+test("an object Argo CD manages is compared with what Argo last applied, and one nothing can be compared with is said to be so", () => {
+  const argo = { kind: "ConfigMap", metadata: { name: "c", creationTimestamp: "2026-12-01T00:00:00Z", annotations: { "kubectl.kubernetes.io/last-applied-configuration": JSON.stringify({ data: { k: "wanted" } }) }, managedFields: [
+    { manager: "argocd-controller", operation: "Update", time: "2026-12-10T05:00:00Z", fieldsV1: { "f:data": { "f:other": {} } } },
+    { manager: "kubectl-edit", operation: "Update", time: "2026-12-10T06:00:00Z", fieldsV1: { "f:data": { "f:k": {} } } }] }, data: { k: "edited", other: "x" } }
+  const b = baselineFor(argo)!
+  expect(b.label).toBe("what Argo CD last applied")
+  expect(b.text).toContain("k: wanted")
+  expect(comparableWith(argo)).toBe(true)
+  const flux = { kind: "ConfigMap", metadata: { name: "f", managedFields: [{ manager: "kustomize-controller", operation: "Apply", time: "2026-12-10T05:00:00Z", fieldsV1: { "f:data": { "f:k": {} } } }, { manager: "kubectl-edit", operation: "Update", time: "2026-12-10T06:00:00Z", fieldsV1: { "f:data": { "f:k": {} } } }] }, data: { k: "v" } }
+  expect(comparableWith(flux)).toBe(false) // a server-side sync leaves nothing to compare with
+  expect(baselineFor(flux)).toBeUndefined()
+  expect(exportObject("configmaps", flux).tool).toBe("flux")
+})

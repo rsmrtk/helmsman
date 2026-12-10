@@ -35,6 +35,8 @@ vim.api.nvim_set_hl(0, "HmRelease", { fg = "#9ece6a" })
 vim.api.nvim_set_hl(0, "HmDrifted", { fg = "#bb9af7", bold = true })
 vim.api.nvim_set_hl(0, "HmHands", { fg = "#f7768e", bold = true })
 vim.api.nvim_set_hl(0, "HmHelm", { fg = "#7aa2f7", bold = true })
+vim.api.nvim_set_hl(0, "HmUnverified", { fg = "#9aa5ce", bold = true })
+vim.api.nvim_set_hl(0, "HmPending", { fg = "#e0af68", bold = true })
 local ns = vim.api.nvim_create_namespace("hm-blame")
 
 local meta
@@ -94,7 +96,9 @@ local function mark(buf)
   local differing = vim.b[buf].hm_hunks
   local gone = info.baseline and differing == 0
   local state
-  if gone then
+  if info.pending then
+    state = "%#HmPending#\u{f135} not released yet%*"
+  elseif gone then
     state = "%#HmRelease#● same as the release%*"
   elseif info.source == "hand" then
     -- no release owns it: it was applied with kubectl (a script, a person), so there is no release it could have drifted from
@@ -107,7 +111,8 @@ local function mark(buf)
     state = "%#HmRelease#● as released%*"
   end
   -- short: the window is not wide. The source of "was" is written under the first line of the file.
-  local button = (info.baseline and not gone) and "%#HmButton#%@v:lua.HmRestore@ \u{f0e2} Restore to release %X%*  " or ""
+  if vim.api.nvim_buf_is_valid(buf) then vim.bo[buf].modifiable = not info.readonly end -- what is not released yet is shown, not edited
+  local button = (info.baseline and not gone and not info.pending) and "%#HmButton#%@v:lua.HmRestore@ \u{f0e2} Restore to release %X%*  " or ""
   local edits = ""
   local e = vim.b[buf].hm_session
   if e and (e[1] + e[2] + e[3]) > 0 then edits = ("  %%#HmGitAdd#+%d %%#HmGitMod#~%d %%#HmGitDel#-%d%%* edited here"):format(e[1], e[2], e[3]) end
@@ -123,7 +128,7 @@ local KIND_ICON = {
   deployment = "\u{f1b3}", statefulset = "\u{f1c0}", daemonset = "\u{f233}", service = "\u{f0ac}", ingress = "\u{f0e8}", configmap = "\u{f013}",
   horizontalpodautoscaler = "\u{f080}", poddisruptionbudget = "\u{f132}", networkpolicy = "\u{f023}", cronjob = "\u{f017}",
 }
-local GROUP_ICON = { Drifted = "\u{f0ec}", Hands = "\u{f256}", Helm = "\u{f013}" }
+local GROUP_ICON = { Drifted = "\u{f0ec}", Hands = "\u{f256}", Unverified = "\u{f128}", Pending = "\u{f135}", Helm = "\u{f013}" }
 local function kind_of(rel) -- `Hands/configmap/x.yaml` or `configmap/x.yaml` -> configmap
   if not rel then return nil end
   local parts = vim.split(rel, "/", { plain = true })
@@ -469,6 +474,14 @@ end
 local function summary(buf, info, list, old, new)
   local out = { { { "  WHAT CHANGED IN THIS FILE", "HmSumTitle" } } }
   local mark1 = (info.marks or {})[1]
+  if info.pending then
+    out[1] = { { "  NOT RELEASED YET: the chart on disk is not what is deployed", "HmSumTitle" } }
+    if info.pending.state == "new" then
+      out[#out + 1] = { { "  This object is NEW: the chart creates it, it does not exist in the cluster yet.", "HmSumText" } }
+    elseif info.pending.state == "removed" then
+      out[#out + 1] = { { "  The chart no longer has this object: the next release deletes it.", "HmSumWas" } }
+    end
+  end
   if info.baseline and list and #list > 0 then
     for i, h in ipairs(list) do
       if i > 8 then
@@ -479,12 +492,25 @@ local function summary(buf, info, list, old, new)
       local where = path_of(new, math.max(1, math.min(sb, #new)))
       local was = ca > 0 and value_of(old[sa], ca - 1) or "(not there)"
       local now = cb > 0 and value_of(new[sb], cb - 1) or "(removed)"
-      out[#out + 1] = { { "  " .. where .. ":   ", "HmSumText" }, { "was ", "Comment" }, { was, "HmSumWas" }, { "   \u{2192}   now ", "Comment" }, { now, "HmSumNow" } }
+      local wasW, nowW = info.pending and "deployed " or "was ", info.pending and "next release " or "now "
+      out[#out + 1] = { { "  " .. where .. ":   ", "HmSumText" }, { wasW, "Comment" }, { was, "HmSumWas" }, { "   \u{2192}   " .. nowW, "Comment" }, { now, "HmSumNow" } }
     end
-    out[#out + 1] = { { "  \"was\" comes from " .. info.baseline.label .. ". Nothing else in this file differs from it.", "Comment" } }
+    if info.pending then
+      out[#out + 1] = { { "  Red is deployed now, green is what the next release makes. Release it with:", "Comment" } }
+      out[#out + 1] = { { "    " .. info.pending.command, "HmSumText" } }
+    else
+      out[#out + 1] = { { "  \"was\" comes from " .. info.baseline.label .. ". Nothing else in this file differs from it.", "Comment" } }
+    end
+  elseif info.pending then
+    out[#out + 1] = { { "  Release it with:", "Comment" } }
+    out[#out + 1] = { { "    " .. info.pending.command, "HmSumText" } }
   elseif mark1 and mark1.created and info.source == "hand" then
     out[#out + 1] = { { ("  Before: it did not exist.   Now: created by %s on %s, and not changed since."):format(mark1.who, when(mark1.time)), "HmSumText" } }
     out[#out + 1] = { { "  So there is no earlier version to compare with, and nothing here to fix.", "Comment" } }
+  elseif info.source == "release+hand" and info.comparable == false then
+    local how = ({ flux = "flux diff kustomization <name>", terraform = "terraform plan", argo = "argocd app diff <app>" })[info.tool or ""] or "the tool's own diff"
+    out[#out + 1] = { { ("  A hand wrote %s, and nothing here says what %s wants (it syncs without leaving a copy)."):format(table.concat(info.handFields or {}, ", "), info.tool or "the tool"), "HmSumText" } }
+    out[#out + 1] = { { "  So hm cannot tell whether it differs. Compare with: " .. how, "Comment" } }
   elseif info.source == "release+hand" then
     out[#out + 1] = { { ("  A hand wrote %s, but the value is the same as the release's: nothing differs from it."):format(table.concat(info.handFields or {}, ", ")), "HmSumText" } }
     out[#out + 1] = { { "  Nothing to fix.", "Comment" } }

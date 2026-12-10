@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { cachedManifest, parseReleaseRows, revisionsOf } from "./helmcache"
+import { cachedManifest, parseReleaseRows, parseReleaseTable, parseSecretNames, revisionsOf } from "./helmcache"
 
 test("a manifest is asked of helm once per revision and read from disk after that; an empty answer is not remembered", async () => {
   const home = mkdtempSync(join(tmpdir(), "hm-hc-"))
@@ -27,4 +27,19 @@ test("the release secrets say the revision in force and the one before it", () =
   expect(revisionsOf(rows, "ticketrush", "ticketrush")).toEqual({ current: "6", previous: "4" }) // a failed attempt is not "the previous revision"
   expect(revisionsOf(rows, "kube-system", "aws-load-balancer-controller")).toEqual({ current: "1" })
   expect(revisionsOf(rows, "x", "y")).toEqual({})
+})
+
+test("the release secrets from the server-side table carry the labels at the end and no contents", () => {
+  const rows = parseReleaseTable("ticketrush   sh.helm.release.v1.ticketrush.v6   helm.sh/release.v1   1   9h   ticketrush   6   deployed\nkube-system   sh.helm.release.v1.lbc.v1   helm.sh/release.v1   1   15h   lbc   1   deployed\nstray line")
+  expect(rows).toEqual([
+    { ns: "ticketrush", name: "ticketrush", revision: 6, status: "deployed", at: "" },
+    { ns: "kube-system", name: "lbc", revision: 1, status: "deployed", at: "" },
+  ])
+})
+
+test("secrets are known by their names alone", () => {
+  expect(parseSecretNames("ticketrush   mysql-admin   Opaque   2   9h\nkube-system   x   kubernetes.io/service-account-token   3   1d")).toEqual([
+    { kind: "Secret", metadata: { name: "mysql-admin", namespace: "ticketrush" }, type: "Opaque" },
+    { kind: "Secret", metadata: { name: "x", namespace: "kube-system" }, type: "kubernetes.io/service-account-token" },
+  ])
 })

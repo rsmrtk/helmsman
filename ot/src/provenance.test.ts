@@ -87,3 +87,16 @@ test("the report says where an earlier value is, and says a creation is not a ch
   expect(created).toContain("NOT A CHANGE")
   expect(created).not.toContain("WHAT IT WAS BEFORE")
 })
+
+import { withoutClusterRbac } from "./provenance"
+test("the cluster's own roles are dropped, one a hand or a release wrote stays, and other kinds are untouched", () => {
+  const rbac = (kind: string, name: string, manager: string) => ({ kind, metadata: { name, managedFields: [{ manager, operation: "Update", time: "2026-12-10T05:00:00Z", fieldsV1: { "f:rules": {} } }] } })
+  const kept = withoutClusterRbac([
+    rbac("ClusterRole", "system:node", "kube-apiserver"),
+    rbac("ClusterRole", "admin-by-hand", "kubectl-edit"),
+    rbac("RoleBinding", "from-release", "helm"),
+    rbac("Role", "eks:addon", "eks"),
+    { kind: "ConfigMap", metadata: { name: "kube-root-ca.crt", managedFields: [] } },
+  ])
+  expect(kept.map((o) => o.metadata.name)).toEqual(["admin-by-hand", "from-release", "kube-root-ca.crt"])
+})

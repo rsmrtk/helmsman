@@ -18,7 +18,7 @@ const liveSvc = (selector: object) => ({ ...obj("Service", "a", "t", [helmWrite,
 test("drifted means the value differs from the release's chart; the same value written by a hand is not a change", () => {
   expect(groupOf(liveSvc({ app: "a" }), NOW, DAY, chartSvc)).toBe("Drifted")
   expect(groupOf(liveSvc({ app: "other" }), NOW, DAY, chartSvc)).toBe("Helm") // equal to the chart: only the release's own recent write remains
-  expect(groupOf(liveSvc({ app: "a" }), NOW, DAY)).toBe("Helm") // no chart to compare with: not claimed as drift
+  expect(groupOf(liveSvc({ app: "a" }), NOW, DAY)).toBe("Unverified") // no chart and no last apply to compare with: not claimed as drift, and not called clean either
 })
 
 test("an object kubectl created and nobody touched is not a change at all; one changed after creation is hands", () => {
@@ -48,4 +48,10 @@ test("the session is written in that layout, with the groups the editor's tree s
   expect(existsSync(join(dir, "Drifted/service/a@t.yaml"))).toBe(true)
   expect(Object.keys(meta.files)).toEqual(["Drifted/service/a@t.yaml"])
   expect(meta.groups?.[0]?.count).toBe(1)
+})
+
+test("an object something syncs that nothing here can compare with, written by a hand, is unverified rather than clean", () => {
+  const flux = { kind: "ConfigMap", metadata: { name: "f", namespace: "t", managedFields: [mf("kustomize-controller", "2026-12-10T05:00:00Z", { "f:data": { "f:k": {} } }), mf("kubectl-edit", "2026-12-10T05:30:00Z", { "f:data": { "f:k": {} } })] }, data: { k: "v" } }
+  expect(groupOf(flux, NOW, DAY)).toBe("Unverified")
+  expect(changeFile("Unverified", flux)).toBe("Unverified/configmap/f@t.yaml")
 })

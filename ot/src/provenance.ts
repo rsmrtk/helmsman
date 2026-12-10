@@ -24,7 +24,7 @@ export function classify(manager: string): { source: Source; tool?: string } {
 
 // fieldsV1 is a tree: "f:name" is a field, `k:{"name":"psp"}` a list element by key, "v:" a set value, "i:" an index. A node with no children is
 // a field the manager owns. Only what a person would change is kept: spec, data and rules, not status or bookkeeping.
-const KEEP = /^(spec|data|binaryData|stringData|rules|subjects|roleRef|webhooks|parameters|immutable|type)(\.|\[|$)/
+const KEEP = /^(spec|data|binaryData|stringData|rules|aggregationRule|subjects|roleRef|webhooks|parameters|immutable|type|secrets|imagePullSecrets|automountServiceAccountToken)(\.|\[|$)/
 
 // A path is its keys joined by dots, list elements in brackets. A key that holds a dot, a bracket or a backslash (a ConfigMap file name, an
 // annotation) has them escaped with a backslash, so `data.a\.txt` is the key `a.txt`.
@@ -219,7 +219,7 @@ export function originReport(kindName: string, kind: string, ns: string | undefi
       "  The cluster keeps only who wrote a field and when, not the value it had. Where the earlier value is:",
       "  · the last `kubectl apply`: the annotation kubectl.kubernetes.io/last-applied-configuration (shown on the line when it differs)",
       ...(release ? [`  · the release: helm get manifest ${release.name} -n ${ns ?? "<ns>"} --revision <N>  (helm history shows the revisions)`] : []),
-      `  · the control-plane audit log, if it is on (CloudWatch Logs Insights, group /aws/eks/${cluster ?? "<cluster>"}/cluster):`,
+      `  · the control-plane audit log, if it is on: A on the row asks it for you (CloudWatch Logs Insights, group /aws/eks/${cluster ?? "<cluster>"}/cluster):`,
       `      fields @timestamp, user.username, verb, requestObject`,
       `      | filter objectRef.resource = "${resource}" and objectRef.name = "${live.metadata?.name}" and verb in ["patch", "update"]`,
       "      | sort @timestamp desc",
@@ -237,4 +237,10 @@ export function originReport(kindName: string, kind: string, ns: string | undefi
     )
   }
   return out
+}
+
+// The cluster writes dozens of roles and bindings of its own (system:*, eks:*): they are not changes, and keeping them would fill the memory and the
+// list for nothing. An RBAC object stays only when a release or a hand wrote something in it; everything else is kept as it was.
+export function withoutClusterRbac(items: any[]): any[] {
+  return items.filter((o) => !/^(Cluster)?Role(Binding)?$/.test(String(o?.kind)) || originOf(o).source !== "system")
 }

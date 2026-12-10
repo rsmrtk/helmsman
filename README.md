@@ -258,6 +258,16 @@ health, nodes, pods, deployments, releases (drifted or in sync) and events, each
 **Drift in the header.** When objects of a release no longer match their chart (a value differs, not merely who wrote it) the header says `✎ N drifted`; `D`, or a
 click on that line, opens them in the editor. It is checked after every read of the cluster with the same test the Changes editor uses.
 
+**More than Helm, and what is not released yet.** The Changes editor also covers roles, role bindings, service accounts, claims and cluster roles (the cluster's own
+`system:*` and `eks:*` ones are left out), so a hand on RBAC shows. An object an Argo CD manages is compared with what Argo last applied; one that Flux or Terraform
+syncs without leaving a copy goes to **Cannot compare** (a hand wrote it, and hm says it cannot tell whether it differs, and how to compare). **Not released yet**
+lists what a chart on disk would change: put the chart in `~/.config/hm/charts.yaml` (`- release: x`, `namespace: y`, `path: ~/charts/x`) and hm renders it
+with the values the release already has and compares it with what is deployed, read-only, with the command that releases it (hook jobs are not counted).
+`A` on a row asks the cluster's audit log (CloudWatch Logs Insights, the last 24 h) who sent what to that object, with the body of each change.
+
+**Faster.** On a cluster that logs in with a plugin (EKS) the login runs once and its token (kept in memory, passed through stdin, never in a file) is used by every
+call, about three times faster; the secrets are read as names only; the managed-fields read happens every 30 s, not every refresh. `HM_NO_TOKEN_CACHE=1` turns the login cache off.
+
 **The editor is live.** While it is open hm reads the cluster again every few seconds and the session follows it: a new change appears in the tree, an object you
 fix (in the editor or anywhere else) leaves its group by itself, open files that nobody edited are re-read, and the bar says `live HH:MM:SS`. A file with
 edits in it is never overwritten; if the cluster changed that object after you opened it the bar says so, and hm refuses to apply a stale edit.

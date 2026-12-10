@@ -41,3 +41,20 @@ export function revisionsOf(rows: ReleaseRow[], ns: string, name: string): { cur
   const previous = mine.filter((r) => r.revision < current.revision && r.status === "superseded").sort((a, b) => b.revision - a.revision)[0]
   return { current: String(current.revision), ...(previous ? { previous: String(previous.revision) } : {}) }
 }
+
+// The same, from the server-side table (`kubectl get secrets -A -l owner=helm -L name,version,status --no-headers`): the label columns come last, and
+// the secrets' contents (the whole release, packed) never leave the cluster. There is no time in it, only an age, so `at` is empty.
+export const parseReleaseTable = (text: string): ReleaseRow[] =>
+  text
+    .split("\n")
+    .map((l) => l.trim().split(/\s+/))
+    .filter((c) => c.length >= 8 && /^\d+$/.test(c[c.length - 2]!))
+    .map((c) => ({ ns: c[0]!, name: c[c.length - 3]!, revision: Number(c[c.length - 2]), status: c[c.length - 1]!, at: "" }))
+
+// the secrets of a namespace listing (`kubectl get secrets -A --no-headers`): their names are all the index needs, not what is in them
+export const parseSecretNames = (text: string): { kind: string; metadata: { name: string; namespace: string }; type: string }[] =>
+  text
+    .split("\n")
+    .map((l) => l.trim().split(/\s+/))
+    .filter((c) => c.length >= 5)
+    .map((c) => ({ kind: "Secret", metadata: { name: c[1]!, namespace: c[0]! }, type: c[2]! }))

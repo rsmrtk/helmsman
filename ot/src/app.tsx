@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { runInteractive } from "./shims"
 import { spawn } from "node:child_process"
-import { explain, helm, kubectl, streamLogs } from "./kube"
+import { aws, explain, helm, kubectl, streamLogs } from "./kube"
 import { buildXray, flatten, initialCollapsed, rollup, XRAY_KINDS, type XLine, type XNode } from "./xray"
 import { pulseLines, summarize, type Pulse, type Tone } from "./pulse"
 import { popeyeReport } from "./popeye"
@@ -36,12 +36,14 @@ import { headerChip, incidentLines, incidentsLines, incidentId } from "./inciden
 import { captureBars, click, drag, release } from "./mouse"
 import { ALL, containersTable, mergeByTime, tagOf, type Tagged } from "./containers"
 import { formatLogLine, levelOf } from "./logfmt"
-import { manifestObject, originOf, originReport, type Release } from "./provenance"
+import { manifestObject, originOf, originReport, withoutClusterRbac, type Release } from "./provenance"
 import { changeFile, changeSet, GROUPS } from "./changeset"
-import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, markSyncError, metaPath, sessionDir, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
-import { cachedManifest, parseReleaseRows, revisionsOf, type ReleaseRow } from "./helmcache"
+import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, EDIT_KINDS_CLUSTER, markSyncError, metaPath, pendingEntries, sessionDir, type Entry, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
+import { chartFingerprint, loadChartConfig, manifestObjects, pendingBetween, type Pending } from "./charts"
+import { auditQuery, auditReport, eksOf, parseAuditRows } from "./audit"
+import { cachedManifest, parseReleaseRows, parseReleaseTable, parseSecretNames, revisionsOf, type ReleaseRow } from "./helmcache"
 import { editorCommand, ensureNvimConfig, kittyBinary, NVIM_APPNAME, nvimAvailable } from "./nvimconfig"
-import { exportObject, type FileInfo } from "./ws"
+import { exportObject, restoredPaths, type FileInfo } from "./ws"
 import { groupItems, nodeSummary, pluralOf, primaryOf, ref, relations, scoped, trace, type Items, type Rel } from "./graph"
 import { categoryTable, CATEGORIES, clusterWideTable, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, statsOf, SYNTHETIC, titleOfKind, type Stats } from "./pages"
 import { CARD_ROWS, cardLines, cardsOf, cardWidth, type Tone as CardTone } from "./cards"
@@ -1281,6 +1283,32 @@ export function App(props: { start?: string } = {}) {
   // Opens the live object in $KUBE_EDITOR / $VISUAL / $EDITOR (nvim) via
   // `kubectl edit`: :wq applies the change, :q! discards it. kubectl itself
   // validates and re-opens on error, so nothing is applied half-way.
+  // Who sent what to an object: the cluster's audit log (EKS keeps it in CloudWatch), asked with Logs Insights for the last day. It is the one place that has
+  // the body of a change, not only who wrote a field and when. A query takes a few seconds and scans a fraction of a cent of log.
+  const objectAudit = (kind: string, row: Row) => {
+    const forNs = rowNs(row)
+    openText("objaudit", `audit(${kind}/${forNs ? forNs + "/" : ""}${row.name})`, async () => {
+      const ctx = cluster() || undefined
+      const eks = eksOf(await kubectl(["config", "view", "--minify", "-o", "json"], ctx).catch(() => "{}"))
+      const group = `/aws/eks/${eks.cluster ?? ctx ?? "cluster"}/cluster`
+      const region = eks.region ? ["--region", eks.region] : []
+      const now = Math.floor(Date.now() / 1000)
+      try {
+        const id = (await aws(["logs", "start-query", ...region, "--log-group-name", group, "--start-time", String(now - 86400), "--end-time", String(now), "--query-string", auditQuery(kind, row.name, forNs), "--query", "queryId", "--output", "text"])).trim()
+        for (let i = 0; i < 30; i++) {
+          const out = await aws(["logs", "get-query-results", ...region, "--query-id", id, "--output", "json"])
+          const status = JSON.parse(out).status
+          if (status === "Complete") return toned(auditReport(`${kind}/${row.name}`, parseAuditRows(out), `CloudWatch Logs Insights, ${group}, the last 24 hours`)).join("\n")
+          if (status === "Failed" || status === "Cancelled" || status === "Timeout") throw new Error(`the query ${status.toLowerCase()}`)
+          await new Promise((r) => setTimeout(r, 1500))
+        }
+        throw new Error("the query took longer than 45 s")
+      } catch (error) {
+        return toned([`AUDIT LOG  ${kind}/${row.name}`, "", `  ✖ could not read ${group}: ${String((error as Error)?.message ?? error)}`, "", "  The audit log needs the aws CLI, access to CloudWatch Logs, and the cluster's audit logging turned on."]).join("\n")
+      }
+    })
+  }
+
   // The editor: the manifests of the namespace as files (a tree on the left, tabs on top), every line marked by who wrote it. Nothing is
   // applied while it is open: after it closes hm shows what changed and asks, then replaces the objects (the resource version makes a change
   // somebody else made meanwhile fail instead of being overwritten).
@@ -1309,6 +1337,17 @@ export function App(props: { start?: string } = {}) {
 
   // What the releases say about these objects: their history, the chart of the revision in force and of the one before it. Read once per release.
   type ReleaseData = { history: Revision[]; chartOf: (o: any) => any; previousOf: (o: any) => { previous?: any; revision?: { current?: string; previous?: string } } }
+  // When each revision was made. The table the index reads has only ages, so the exact times are asked once (this one does read the secrets' contents,
+  // which is why it is not part of the background read) and kept for five minutes.
+  let helmTimes: { key: string; at: number; map: Map<string, string> } | undefined
+  const releaseTimes = async (ctx: string | undefined) => {
+    const key = cluster() ?? ""
+    if (helmTimes && helmTimes.key === key && Date.now() - helmTimes.at < 5 * 60_000) return helmTimes.map
+    const rows = await kubectl(["get", "secrets", "-A", "-l", "owner=helm", "--no-headers", "-o", "custom-columns=NS:.metadata.namespace,NAME:.metadata.labels.name,VER:.metadata.labels.version,STATUS:.metadata.labels.status,AT:.metadata.creationTimestamp"], ctx).then(parseReleaseRows, () => [])
+    helmTimes = { key, at: Date.now(), map: new Map(rows.map((r) => [`${r.ns}/${r.name}/${r.revision}`, r.at])) }
+    return helmTimes.map
+  }
+
   const loadReleaseData = async (items: any[], forNs: string | undefined, ctx: string | undefined): Promise<ReleaseData> => {
     const key0 = cluster() ?? ""
     const rows = helmRows && helmRows.key === key0 ? helmRows.rows : undefined
@@ -1321,10 +1360,14 @@ export function App(props: { start?: string } = {}) {
     let history: Revision[] = []
     const revs = new Map<string, { current?: string; previous?: string }>()
     if (rows) {
+      // the times are never waited for: what was read before is used, and a stale or missing set is asked for in the background (the next sync has it)
+      const timed = rows.some((r) => !r.at)
+      const times = timed && helmTimes?.key === key0 ? helmTimes.map : undefined
+      if (timed) void releaseTimes(ctx)
       for (const [key, r] of found) {
         revs.set(key, revisionsOf(rows, r.ns, r.name))
         for (const row of rows.filter((x) => x.ns === r.ns && x.name === r.name).sort((a, b) => b.revision - a.revision).slice(0, 8)) {
-          history.push({ release: forNs ? r.name : `${r.name} (${r.ns})`, revision: row.revision, status: row.status, updated: row.at })
+          history.push({ release: forNs ? r.name : `${r.name} (${r.ns})`, revision: row.revision, status: row.status, updated: row.at || times?.get(`${row.ns}/${row.name}/${row.revision}`) || "" })
         }
       }
     } else {
@@ -1357,12 +1400,49 @@ export function App(props: { start?: string } = {}) {
     }
   }
 
-  type Plan = { items: any[]; place?: (o: any) => string; groups?: GroupMeta[]; release?: ReleaseData; target: (infos: FileInfo[]) => string | undefined }
+  // What is not released yet: the charts listed in ~/.config/hm/charts.yaml, rendered with the values their releases already have and compared with what
+  // is deployed. A render costs a helm call, so it is kept until the revision, or a file of the chart, changes.
+  const pendingCache = new Map<string, Pending[]>()
+  const pendingWarned = new Set<string>()
+  const pendingFor = async (ctx: string | undefined): Promise<Entry[]> => {
+    const confs = loadChartConfig()
+    const rows = helmRows && helmRows.key === (cluster() ?? "") ? helmRows.rows : []
+    const out: Entry[] = []
+    for (const conf of confs) {
+      const revision = revisionsOf(rows, conf.namespace, conf.release).current
+      if (!revision) continue // the release is not deployed (here): nothing to compare the chart with
+      const key = `${ctx ?? ""}/${conf.namespace}/${conf.release}@${revision}:${chartFingerprint(conf.path)}`
+      let list = pendingCache.get(key)
+      if (!list) {
+        const scratch = mkdtempSync(path.join(tmpdir(), "hm-chart-"))
+        try {
+          const deployed = await cachedManifest(ctx ?? "", conf.namespace, conf.release, revision, () => helm(["get", "manifest", conf.release, "-n", conf.namespace], ctx).catch(() => ""))
+          const values = await helm(["get", "values", conf.release, "-n", conf.namespace, "-o", "json"], ctx)
+          const file = path.join(scratch, "values.json")
+          writeFileSync(file, values, { mode: 0o600 }) // the values of a release may hold something private: a file only this user reads, gone at once
+          const rendered = await helm(["template", conf.release, conf.path, "-n", conf.namespace, "-f", file], ctx)
+          list = pendingBetween(manifestObjects(deployed), manifestObjects(rendered), conf.namespace)
+        } catch (error) {
+          if (!pendingWarned.has(key)) say(`Not released yet: could not render ${conf.path}: ${String((error as Error)?.message ?? error).slice(0, 120)}`, true)
+          pendingWarned.add(key)
+          list = []
+        } finally {
+          rmSync(scratch, { recursive: true, force: true })
+        }
+        pendingCache.set(key, list)
+      }
+      out.push(...pendingEntries(list, conf, revision))
+    }
+    return out
+  }
+
+  type Plan = { items: any[]; place?: (o: any) => string; groups?: GroupMeta[]; release?: ReleaseData; extra?: Entry[]; target: (infos: FileInfo[]) => string | undefined }
 
   // Opens the editor on a session, and when it closes shows what was changed and asks before it applies it.
   const runEditor = async (what: { kind: string; name: string; ns?: string; label: string; dir: string; intro: string }, load: (fresh?: boolean) => Promise<Plan>) => {
     const ctx = cluster() || undefined
     let session: ReturnType<typeof writeSession> | undefined
+    let releaseData: ReleaseData | undefined // what the releases say, kept for the apply: it hands restored fields back to them
     // opening only reads (it is allowed in read-only mode and asks nothing): the apply after it is what asks
     await guard(
       { action: "edit", kind: what.kind, name: what.name, namespace: what.ns, detail: `open ${what.label} in the editor (nothing is applied until the diff is confirmed)`, mutating: false },
@@ -1371,7 +1451,8 @@ export function App(props: { start?: string } = {}) {
         try {
           const plan = await load(false)
           const release = plan.release ?? (await loadReleaseData(plan.items, what.ns, ctx))
-          session = writeSession(what.dir, ctx ?? "current", what.ns ?? "all namespaces", plan.items, release.history, plan.place, plan.groups, release.chartOf, release.previousOf)
+          releaseData = release
+          session = writeSession(what.dir, ctx ?? "current", what.ns ?? "all namespaces", plan.items, release.history, plan.place, plan.groups, release.chartOf, release.previousOf, plan.extra)
           const target = plan.target(session.infos)
           if (!target) {
             say("Nothing to edit", true)
@@ -1387,7 +1468,7 @@ export function App(props: { start?: string } = {}) {
             try {
               const again = await load(true)
               const rel = again.release ?? (await loadReleaseData(again.items, what.ns, ctx))
-              syncSession(session, again.items, rel.history, again.place, again.groups, rel.chartOf, rel.previousOf)
+              syncSession(session, again.items, rel.history, again.place, again.groups, rel.chartOf, rel.previousOf, again.extra)
             } catch (error) {
               markSyncError(session, String((error as Error)?.message ?? error))
             } finally {
@@ -1417,6 +1498,7 @@ export function App(props: { start?: string } = {}) {
       lines.push(`${MARK.head}${info.kind}/${info.name}`)
       for (const l of (await diffText(info.text, edited)).slice(0, 24)) lines.push(l.startsWith("+") ? `${MARK.ok}${l}` : l.startsWith("-") ? `${MARK.error}${l}` : `${MARK.muted}${l}`)
     }
+    if (changed.some((c) => c.info.release)) lines.push("", `${MARK.muted}Fields put back to the release's values return to the release with their ownership (its whole chart object is applied, as its own field manager, forced), so its next upgrade does not conflict; anything else you edited is replaced on top.`)
     await guard(
       { action: "edit", kind: what.kind, name: changed.map((c) => c.info.name).join(","), namespace: what.ns, detail: `apply ${changed.length} edited manifest(s): ${changed.map((c) => `${c.info.kind}/${c.info.name}`).join(", ")}` },
       { level: "high", lines },
@@ -1426,13 +1508,34 @@ export function App(props: { start?: string } = {}) {
           try {
             // the object is read once more: if only its version moved (a status update is a new version) the edit goes in with the current one;
             // if its content changed in the cluster since the editor loaded it, nothing is overwritten
-            const nowObj = JSON.parse(await kubectl(["get", info.kind, info.name, ...(info.ns ? ["-n", info.ns] : []), "-o", "json"], ctx))
+            const nowObj = JSON.parse(await kubectl(["get", info.kind, info.name, ...(info.ns ? ["-n", info.ns] : []), "-o", "json", "--show-managed-fields"], ctx))
             if (withoutVersion(exportObject(info.kind, nowObj).text) !== withoutVersion(info.text)) throw new Error("it changed in the cluster after the editor loaded it: close the editor and open it again")
             const scratch = mkdtempSync(path.join(tmpdir(), "hm-apply-")) // not in the session folder: the editor's tree shows that
             try {
-              const target = path.join(scratch, "object.yaml")
-              writeFileSync(target, withVersion(edited, nowObj.metadata.resourceVersion))
-              await kubectl(["replace", "-f", target], ctx)
+              const replace = async (text: string, version: string) => {
+                const target = path.join(scratch, "object.yaml")
+                writeFileSync(target, withVersion(text, version))
+                await kubectl(["replace", "-f", target], ctx)
+              }
+              // Putting a field back to the release's value with a replace would make the replacer its owner, and the release's next upgrade would conflict
+              // with it. A field changes owner only when an apply is forced over a different value, and an apply as the release's field manager must say
+              // everything that manager owns (it deletes what it leaves out). So when fields are put back, the WHOLE chart object is applied first, as the
+              // release's own manager and forced: they return to the release with their owner. What else was edited is replaced on top.
+              const before = originOf(nowObj)
+              const chart = releaseData?.chartOf(nowObj)
+              const manager = before.writers.find((w) => w.source === "release")?.manager
+              const editedObj = (globalThis as any).Bun.YAML.parse(edited)
+              const restores = before.source === "release+hand" && !!chart && !!manager && restoredPaths(nowObj, editedObj, chart).length > 0
+              if (restores) {
+                const object = JSON.parse(JSON.stringify(chart))
+                object.metadata.namespace ??= nowObj.metadata.namespace
+                delete object.status
+                const file = path.join(scratch, "chart.json")
+                writeFileSync(file, JSON.stringify(object))
+                await kubectl(["apply", "--server-side", `--field-manager=${manager}`, "--force-conflicts", "-f", file], ctx)
+                const fresh = JSON.parse(await kubectl(["get", info.kind, info.name, ...(info.ns ? ["-n", info.ns] : []), "-o", "json"], ctx))
+                if (withoutVersion(exportObject(info.kind, fresh).text) !== withoutVersion(edited)) await replace(edited, fresh.metadata.resourceVersion)
+              } else await replace(edited, nowObj.metadata.resourceVersion)
             } finally {
               rmSync(scratch, { recursive: true, force: true })
             }
@@ -1473,14 +1576,16 @@ export function App(props: { start?: string } = {}) {
       async (fresh) => {
         // what the last read of the cluster saw, when it was a few seconds ago: no call to the cluster at all
         const seen = !fresh && trackedRaw && trackedRaw.key === (cluster() ?? "") && Date.now() - trackedRaw.at < FRESH_MS ? trackedRaw.items : undefined
-        const all = seen ?? ((JSON.parse(await kubectl(["get", EDIT_KINDS, "-A", "-o", "json", "--show-managed-fields"], ctx)).items ?? []) as any[])
+        const all = seen ?? ((JSON.parse(await kubectl(["get", `${EDIT_KINDS},${EDIT_KINDS_CLUSTER}`, "-A", "-o", "json", "--show-managed-fields"], ctx)).items ?? []) as any[])
         // the releases first: what is "drifted" is decided by comparing values with the chart, not by who wrote a field
         const release = await loadReleaseData(all.filter((o) => o.metadata?.annotations?.["meta.helm.sh/release-name"]), undefined, ctx)
         const set = changeSet(all, Date.now(), 24 * 3600_000, release.chartOf)
         const group = new Map(set.map((c) => [c.obj, c.group]))
-        const groups = GROUPS.map((g) => ({ dir: g.dir, label: g.label, hl: g.hl, count: set.filter((c) => c.group === g.dir).length })).filter((g) => g.count > 0)
+        const extra = await pendingFor(ctx)
+        const groups = GROUPS.map((g) => ({ dir: g.dir, label: g.label, hl: g.hl, count: set.filter((c) => c.group === g.dir).length + (g.dir === "Pending" ? extra.length : 0) })).filter((g) => g.count > 0)
         return {
           items: set.map((c) => c.obj),
+          extra,
           place: (o) => changeFile(group.get(o)!, o),
           groups,
           release,
@@ -1590,8 +1695,8 @@ export function App(props: { start?: string } = {}) {
   // Read in parallel groups (kubectl fetches the kinds of one call one after another, so 21 kinds in one call took ~2.8 s;
   // ten calls at once take ~1.1 s). The big cluster-wide kinds (CRDs, cluster roles: ~3 MB) are not part of it: only their
   // counts are read, and only for the cluster-wide page.
-  const CORE_GROUPS = ["pods", "deployments,replicasets,statefulsets", "daemonsets,jobs,cronjobs", "services,endpointslices,ingresses", "networkpolicies,configmaps,secrets", "persistentvolumeclaims,serviceaccounts,roles", "rolebindings,horizontalpodautoscalers,poddisruptionbudgets", "resourcequotas,limitranges"]
-  const TRACKED = EDIT_KINDS // the objects the editor shows: read with who wrote each field, and kept for it
+  const CORE_GROUPS = ["pods", "deployments,replicasets,statefulsets", "daemonsets,jobs,cronjobs", "services,endpointslices,ingresses", "networkpolicies,configmaps", "persistentvolumeclaims,serviceaccounts,roles", "rolebindings,horizontalpodautoscalers,poddisruptionbudgets,resourcequotas,limitranges"]
+  const TRACKED = `${EDIT_KINDS},${EDIT_KINDS_CLUSTER}` // the objects the editor shows: read with who wrote each field, and kept for it
   const SMALL_WIDE = "nodes,namespaces,persistentvolumes,storageclasses,ingressclasses"
   const HEAVY_WIDE = ["clusterroles", "clusterrolebindings", "priorityclasses", "runtimeclasses", "validatingwebhookconfigurations", "mutatingwebhookconfigurations", "customresourcedefinitions"]
   const GATEWAY_API = "gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io,grpcroutes.gateway.networking.k8s.io,referencegrants.gateway.networking.k8s.io,gatewayclasses.gateway.networking.k8s.io"
@@ -1627,6 +1732,7 @@ export function App(props: { start?: string } = {}) {
   let helmRows: { key: string; at: number; rows: ReleaseRow[] } | undefined
   // the editor opens from what hm last read, however old (up to this), and its first sync a moment later brings it up to date: nothing waits for the cluster
   const FRESH_MS = 5 * 60_000
+  const TRACKED_EVERY_MS = 30_000
 
   // How many objects differ from their release's chart: the same test the Changes editor uses, run after each read of the cluster, so the header
   // knows without anyone opening anything. The charts come from the disk cache; only a revision seen for the first time asks helm.
@@ -1650,24 +1756,28 @@ export function App(props: { start?: string } = {}) {
     const ctx = cluster() || undefined
     const read = (kinds: string, extra: string[] = ["-A"]) => kubectl(["get", kinds, ...extra, "-o", "json"], ctx).then((t) => (JSON.parse(t).items ?? []) as any[])
     const run = (async () => {
-      const [core, small, events, gateway, eventNames, tracked, rows] = await Promise.all([
+      // who wrote each object people change is slow to move and the heaviest thing read (every object with its managed fields): it is read again at most every 30 s
+      const reuse = trackedRaw && trackedRaw.key === key && Date.now() - trackedRaw.at < TRACKED_EVERY_MS ? trackedRaw.items : undefined
+      const [core, small, events, gateway, eventNames, tracked, rows, secretNames] = await Promise.all([
         Promise.all(CORE_GROUPS.map((g) => read(g))),
         read(SMALL_WIDE, []).catch(() => [] as any[]),
         read("events", ["-A", "--field-selector", "type=Warning"]).catch(() => [] as any[]),
         gatewayKnown.get(key) === false ? Promise.resolve(undefined) : read(GATEWAY_API).catch(() => undefined),
         // only how many events each namespace has (its list shows them all); the warnings are read in full above
         kubectl(["get", "events", "-A", "--no-headers", "-o", "custom-columns=NS:.metadata.namespace"], ctx).catch(() => ""),
-        // who wrote each of the objects people change: kept as a small record per object, the managed fields themselves are dropped at once
-        read(TRACKED, ["-A", "--show-managed-fields"]).catch(() => [] as any[]),
-        // one secret per release revision, labelled with release, revision and status: what is deployed, without calling helm
-        kubectl(["get", "secrets", "-A", "-l", "owner=helm", "--no-headers", "-o", "custom-columns=NS:.metadata.namespace,NAME:.metadata.labels.name,VER:.metadata.labels.version,STATUS:.metadata.labels.status,AT:.metadata.creationTimestamp"], ctx).then(parseReleaseRows, () => undefined),
+        reuse ? Promise.resolve(reuse) : read(TRACKED, ["-A", "--show-managed-fields"]).then(withoutClusterRbac).catch(() => [] as any[]),
+        // one secret per release revision, labelled with release, revision and status: what is deployed, without calling helm. The server-side table is
+        // asked for, so the secrets' contents (a whole packed release each) stay in the cluster.
+        kubectl(["get", "secrets", "-A", "-l", "owner=helm", "-L", "name,version,status", "--no-headers"], ctx).then(parseReleaseTable, () => undefined),
+        // the secrets themselves are only names to the index: the table, not the objects, so no secret value is read at all
+        kubectl(["get", "secrets", "-A", "--no-headers"], ctx).then(parseSecretNames, () => [] as any[]),
       ])
-      trackedRaw = { key, at: Date.now(), items: tracked }
+      if (!reuse) trackedRaw = { key, at: Date.now(), items: tracked }
       if (rows) helmRows = { key, at: Date.now(), rows }
-      void updateDrift(key)
+      if (!reuse) void updateDrift(key)
       gatewayKnown.set(key, gateway !== undefined)
       setHasGateway(gateway !== undefined)
-      const items = groupItems([...core.flat(), ...small, ...(gateway ?? []), ...events])
+      const items = groupItems([...core.flat(), ...small, ...secretNames, ...(gateway ?? []), ...events])
       items.origins = tracked.map((o: any) => ({ okind: pluralOf(o.kind), metadata: { name: o.metadata?.name, namespace: o.metadata?.namespace }, origin: originOf(o) }))
       items.events_total = eventNames.split("\n").map((l) => l.trim()).filter(Boolean).map((ns) => ({ metadata: { namespace: ns } }))
       indexCache = { key, at: Date.now(), items }
@@ -2769,6 +2879,7 @@ export function App(props: { start?: string } = {}) {
       if (seq === "x" && row && v.kind === "pods") return diagnose(row)
       if (seq === "u" && row && v.kind === "namespaces") return useNamespace(row.name)
       if (seq === "o" && row && ORIGIN_KINDS.has(v.kind)) return originScreen(v.kind, row)
+      if (seq === "A" && row && ORIGIN_KINDS.has(v.kind)) return objectAudit(v.kind, row)
       if (seq === "o" && row && v.kind === "pods") {
         const at = table()?.columns.indexOf("NODE") ?? -1
         const nodeName = at >= 0 ? row.cells[at] : undefined
@@ -3192,7 +3303,7 @@ export function App(props: { start?: string } = {}) {
         )
       }
     }
-    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain", "triage", "trace", "node", "secret", "secretd", "db", "origin"].includes(v.name)) {
+    if (v.type === "text" && ["overview", "gpu", "warnings", "diff", "drift", "init", "audit", "policy", "incident", "incidents", "brain", "triage", "trace", "node", "secret", "secretd", "db", "origin", "audit", "objaudit"].includes(v.name)) {
       const { tone, text: shown } = toneOf(line)
       const fg = tone === "ok" ? PAL.navajo : tone === "warn" ? PAL.darkOrange : tone === "error" ? PAL.orangeRed : tone === "muted" ? PAL.slate : tone === "head" ? PAL.aqua : PAL.sky
       // the line the cursor is on (triage): a bar in the colour of how bad it is, with dark text, like any selected row

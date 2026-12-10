@@ -88,3 +88,20 @@ test("every file is also kept as hm wrote it, for the editor's margin: renewed w
   syncSession(session, [], [], place)
   expect(existsSync(join(origDir(dir), "G/configmap/a.yaml"))).toBe(false) // gone with its file
 })
+
+import { pendingEntries } from "./editws"
+import { pendingBetween, manifestObjects } from "./charts"
+test("what is not released yet is written as read-only files with the deployed text as their red side, and is never applied", () => {
+  const manifest = (r: number) => `---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: psp\n  namespace: t\nspec:\n  replicas: ${r}\n`
+  const pending = pendingBetween(manifestObjects(manifest(1)), manifestObjects(manifest(2)), "t")
+  const extra = pendingEntries(pending, { release: "rel", namespace: "t", path: "/charts/x" }, "6")
+  const dir = join(mkdtempSync(join(tmpdir(), "hm-pend-")), "s")
+  const session = writeSession(dir, "ctx", "all", [], [], undefined, undefined, undefined, undefined, extra)
+  expect(session.infos.map((i) => i.file)).toEqual(["Pending/deployment/psp@t.yaml"])
+  expect(readFileSync(join(dir, "Pending/deployment/psp@t.yaml"), "utf8")).toContain("replicas: 2") // what the next release makes
+  expect(readFileSync(join(`${dir}.base`, "Pending/deployment/psp@t.yaml"), "utf8")).toContain("replicas: 1") // what is deployed
+  const meta = JSON.parse(readFileSync(metaPath(dir), "utf8"))
+  expect(meta.files["Pending/deployment/psp@t.yaml"].pending.command).toBe("helm upgrade rel /charts/x -n t --reuse-values")
+  writeFileSync(join(dir, "Pending/deployment/psp@t.yaml"), "tampered\n")
+  expect(changedFiles(dir, session.infos)).toEqual([]) // read-only: not an edit to apply
+})

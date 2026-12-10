@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { kubeNodesTable, kubePodsTable } from "./kube-hm"
+import { buildLogin, pluginOf, type Login } from "./login"
 import { containersOf, defaultContainer, mergeByTime, whyNoLogs, withProbes, type ContainerInfo, type Tagged } from "./containers"
 
 // The cluster side: everything the pages read comes from kubectl, so hm needs nothing but a kubeconfig and kubectl on
@@ -33,18 +34,70 @@ export function helm(args: string[], context?: string): Promise<string> {
   })
 }
 
-// `context` picks one kubeconfig cluster without touching the user's current context. The `--context=<name>` form
-// keeps a name that starts with "-" from being read as another flag.
-export function kubectl(args: string[], context?: string): Promise<string> {
+// the aws CLI, for the audit log: its own first stderr line when it fails, or nothing when it is not installed.
+export function aws(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("kubectl", context ? [`--context=${context}`, ...args] : args, { timeout: 20_000, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error(explain(stderr || error.message, context)))
-        return
-      }
-      resolve(stdout)
+    execFile("aws", args, { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(String(stderr).split("\n").find((l) => l.trim()) || error.message))
+      else resolve(stdout)
     })
   })
+}
+
+// `context` picks one kubeconfig cluster without touching the user's current context. The `--context=<name>` form
+// keeps a name that starts with "-" from being read as another flag.
+const run = (command: string, args: string[], input?: string, env?: NodeJS.ProcessEnv, context?: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const child = execFile(command, args, { timeout: 20_000, maxBuffer: 256 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout, stderr) => {
+      if (error) reject(new Error(explain(stderr || error.message, context)))
+      else resolve(stdout)
+    })
+    if (input !== undefined) child.stdin?.end(input)
+  })
+
+// The login of a cluster, once for all the calls (see login.ts): the plugin runs one time, not once per kubectl. It is asked for again a minute before
+// the token expires, and not at all for five minutes after a cluster turned out to have no plugin to cache. HM_NO_TOKEN_CACHE=1 turns it off.
+type Entry = { at: number; login: Promise<Login | null> }
+const logins = new Map<string, Entry>()
+
+async function fetchLogin(context?: string): Promise<Login | null> {
+  try {
+    const view = await run("kubectl", ["config", "view", "--minify", "--flatten", "-o", "json", ...(context ? [`--context=${context}`] : [])])
+    const plugin = pluginOf(view)
+    if (!plugin) return null
+    const credential = await run(plugin.command, plugin.args, undefined, { ...process.env, ...plugin.env })
+    return buildLogin(view, credential)
+  } catch {
+    return null
+  }
+}
+
+async function loginFor(context?: string): Promise<Login | null> {
+  if (process.env.HM_NO_TOKEN_CACHE) return null
+  const key = context ?? ""
+  const have = logins.get(key)
+  if (have) {
+    const login = await have.login
+    if (login ? login.until > Date.now() : Date.now() - have.at < 5 * 60_000) return login
+  }
+  const entry = { at: Date.now(), login: fetchLogin(context) }
+  logins.set(key, entry) // set before anything is awaited: a burst of calls shares this one fetch
+  return entry.login
+}
+
+export async function kubectl(args: string[], context?: string): Promise<string> {
+  // `config` is about the kubeconfig itself: it must see the real one (the plugin and its arguments), not the token copy
+  const login = args[0] === "config" ? null : await loginFor(context)
+  if (login) {
+    try {
+      return await run("kubectl", ["--kubeconfig=/dev/stdin", ...args], login.config, undefined, context)
+    } catch (error) {
+      // the cached token was refused: forget it and ask the way it always was
+      if (!/unauthorized|logged in|credentials|token/i.test(String((error as Error)?.message))) throw error
+      logins.delete(context ?? "")
+    }
+  }
+  return run("kubectl", context ? [`--context=${context}`, ...args] : args, undefined, undefined, context)
 }
 
 const HEADER_WORD = /^[A-Z][A-Z0-9 ()/._:-]*$/

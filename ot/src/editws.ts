@@ -5,15 +5,18 @@ import { execFile } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { baselineFor, exportObject, type Baseline, type FileInfo, type Mark } from "./ws"
+import { baselineFor, comparableWith, editable, emitYaml, exportObject, type Baseline, type FileInfo, type Mark } from "./ws"
+import type { ChartConf, Pending } from "./charts"
 import { pluralOf } from "./graph"
 
 // What the namespace shows in the sidebar. Secrets are never written out.
-export const EDIT_KINDS = "deployments,statefulsets,daemonsets,services,ingresses,configmaps,horizontalpodautoscalers,poddisruptionbudgets,networkpolicies,cronjobs"
+export const EDIT_KINDS = "deployments,statefulsets,daemonsets,services,ingresses,configmaps,horizontalpodautoscalers,poddisruptionbudgets,networkpolicies,cronjobs,roles,rolebindings,serviceaccounts,persistentvolumeclaims"
+// not in a namespace: who may do what in the whole cluster. A hand on these is the change that matters most, and nothing else shows it.
+export const EDIT_KINDS_CLUSTER = "clusterroles,clusterrolebindings"
 
 export type Revision = { release: string; revision: string | number; status?: string; updated?: string; description?: string }
 export type GroupMeta = { dir: string; label: string; hl: string; count: number }
-export type Meta = { namespace: string; context: string; history: Revision[]; groups?: GroupMeta[]; seq?: number; syncedAt?: number; stale?: string[]; error?: string; files: Record<string, { kind: string; name: string; release?: string; source: string; handFields: string[]; marks: Mark[]; baseline?: { label: string; count: number } }> }
+export type Meta = { namespace: string; context: string; history: Revision[]; groups?: GroupMeta[]; seq?: number; syncedAt?: number; stale?: string[]; error?: string; files: Record<string, { kind: string; name: string; release?: string; source: string; tool?: string; comparable?: boolean; readonly?: boolean; pending?: { state: string; release: string; command: string }; handFields: string[]; marks: Mark[]; baseline?: { label: string; count: number } }> }
 
 // next to the session folder, not in it: the editor's tree must show manifests only
 export const metaPath = (dir: string) => `${dir}.meta.json`
@@ -25,23 +28,41 @@ export const origDir = (dir: string) => `${dir}.orig`
 export const sessionDir = (context: string, ns: string, home = homedir()) => join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "hm", "ws", context || "current", ns)
 
 type Previous = (item: any) => { chart?: any; previous?: any; revision?: { current?: string; previous?: string } }
-type Entry = { info: FileInfo; baseline?: Baseline }
+export type Entry = { info: FileInfo; baseline?: Baseline; comparable: boolean }
 
 // A file's record for the editor: who wrote which line, where its "was" comes from.
-const metaOf = (e: Entry) => ({ kind: e.info.kind, name: e.info.name, ...(e.info.release ? { release: e.info.release } : {}), source: e.info.source, handFields: e.info.handFields, marks: e.info.marks, ...(e.baseline ? { baseline: { label: e.baseline.label, count: e.baseline.count } } : {}) })
+const metaOf = (e: Entry) => ({ kind: e.info.kind, name: e.info.name, ...(e.info.release ? { release: e.info.release } : {}), source: e.info.source, ...(e.info.tool ? { tool: e.info.tool } : {}), ...(e.info.readonly ? { readonly: true, pending: e.info.pending } : {}), comparable: e.comparable, handFields: e.info.handFields, marks: e.info.marks, ...(e.baseline ? { baseline: { label: e.baseline.label, count: e.baseline.count } } : {}) })
 
 // The files of a session for these objects, not yet written. `place` decides where an object's file goes (the default is a folder per kind);
 // the baseline is what it was meant to be, for the editor's red lines: only when the data says something (a chart, a last apply, a previous revision).
-function buildEntries(items: any[], place?: (item: any) => string, chartOf?: (item: any) => any, previousOf?: Previous): Entry[] {
-  const out: Entry[] = []
+function buildEntries(items: any[], place?: (item: any) => string, chartOf?: (item: any) => any, previousOf?: Previous, extra: Entry[] = []): Entry[] {
+  const out: Entry[] = [...extra]
   for (const item of items) {
     if (!item?.kind || !item.metadata?.name || item.kind === "Secret") continue
     const exported = exportObject(pluralOf(item.kind), item, chartOf?.(item))
     const info = place ? { ...exported, file: place(item) } : exported
     const rev = previousOf?.(item)
-    out.push({ info, baseline: baselineFor(item, rev?.chart ?? chartOf?.(item), rev?.previous, rev?.revision) })
+    const chart = rev?.chart ?? chartOf?.(item)
+    out.push({ info, baseline: baselineFor(item, chart, rev?.previous, rev?.revision), comparable: comparableWith(item, chart) })
   }
   return out
+}
+
+// The files for what is not released yet: each object as the chart would make it (or as it is deployed, when the chart drops it), read-only. The red
+// lines of the editor come from the deployed text, the green ones from the rendered one, so a file shows what the next release changes.
+export function pendingEntries(list: Pending[], conf: ChartConf, revision?: string): Entry[] {
+  const command = `helm upgrade ${conf.release} ${conf.path} -n ${conf.namespace} --reuse-values`
+  const text = (o: any) => emitYaml(editable(o)).map((l) => l.text).join("\n") + "\n"
+  return list.map((p) => {
+    const shown = p.state === "removed" ? p.deployed : p.rendered
+    const info: FileInfo = {
+      file: `Pending/${String(p.kind).toLowerCase()}/${p.name}${p.ns ? "@" + p.ns : ""}.yaml`,
+      kind: pluralOf(p.kind), name: p.name, ...(p.ns ? { ns: p.ns } : {}), text: text(shown), marks: [], release: conf.release, source: "pending", handFields: [],
+      readonly: true, pending: { state: p.state, release: conf.release, command },
+    }
+    const baseline: Baseline | undefined = p.state === "changed" ? { label: `what is deployed now (release ${conf.release}${revision ? ", revision " + revision : ""})`, text: text(p.deployed), count: p.fields } : undefined
+    return { info, ...(baseline ? { baseline } : {}), comparable: true }
+  })
 }
 
 export type Session = { dir: string; context: string; infos: FileInfo[]; meta: Meta }
@@ -65,13 +86,13 @@ const writeMeta = (dir: string, meta: Meta) => {
 }
 
 // Writes the session (replacing the last one of this namespace).
-export function writeSession(dir: string, context: string, ns: string, items: any[], history: Revision[] = [], place?: (item: any) => string, groups?: GroupMeta[], chartOf?: (item: any) => any, previousOf?: Previous): Session {
+export function writeSession(dir: string, context: string, ns: string, items: any[], history: Revision[] = [], place?: (item: any) => string, groups?: GroupMeta[], chartOf?: (item: any) => any, previousOf?: Previous, extra?: Entry[]): Session {
   rmSync(dir, { recursive: true, force: true })
   rmSync(baseDir(dir), { recursive: true, force: true })
   rmSync(origDir(dir), { recursive: true, force: true })
   const meta: Meta = { namespace: ns, context, history, ...(groups ? { groups } : {}), files: {}, seq: 0, syncedAt: Date.now(), stale: [] }
   const infos: FileInfo[] = []
-  for (const e of buildEntries(items, place, chartOf, previousOf)) {
+  for (const e of buildEntries(items, place, chartOf, previousOf, extra)) {
     writeFile(join(dir, e.info.file), e.info.text)
     writeFile(join(origDir(dir), e.info.file), e.info.text)
     if (e.baseline) writeFile(join(baseDir(dir), e.info.file), e.baseline.text)
@@ -87,10 +108,10 @@ export type SyncResult = { added: string[]; removed: string[]; updated: string[]
 // Brings an open session up to date with the cluster without touching what a person is editing: a file nobody edited follows the cluster (new
 // objects appear, changed ones are rewritten, ones that are no longer a change disappear); a file with edits in it is left alone, and named stale
 // when the cluster changed that object since. The editor sees the meta file change and redraws.
-export function syncSession(session: Session, items: any[], history: Revision[], place?: (item: any) => string, groups?: GroupMeta[], chartOf?: (item: any) => any, previousOf?: Previous): SyncResult {
+export function syncSession(session: Session, items: any[], history: Revision[], place?: (item: any) => string, groups?: GroupMeta[], chartOf?: (item: any) => any, previousOf?: Previous, extra?: Entry[]): SyncResult {
   const { dir, infos, meta } = session
   const result: SyncResult = { added: [], removed: [], updated: [], stale: [] }
-  const entries = buildEntries(items, place, chartOf, previousOf)
+  const entries = buildEntries(items, place, chartOf, previousOf, extra)
   const wanted = new Set(entries.map((e) => e.info.file))
   const read = (file: string) => {
     try {
@@ -165,6 +186,7 @@ export function markSyncError(session: Session, message: string) {
 export function changedFiles(dir: string, infos: FileInfo[]): { info: FileInfo; edited: string }[] {
   const out: { info: FileInfo; edited: string }[] = []
   for (const info of infos) {
+    if (info.readonly) continue // what is not released yet is shown, never applied
     let edited: string
     try {
       edited = readFileSync(join(dir, info.file), "utf8")

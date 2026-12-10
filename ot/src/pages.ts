@@ -136,9 +136,9 @@ export function clusterWideTable(it: Items, gateway: boolean): Table {
 
 // Kinds whose lists get the PROBLEMS column (and, for services, what is behind them): the same checks as the pages above.
 // the kinds whose lists say who manages them (a release, or a hand), and which `o` opens the origin page for
-export const ORIGIN_KINDS = new Set(["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers"])
+export const ORIGIN_KINDS = new Set(["deployments", "statefulsets", "daemonsets", "services", "ingresses", "horizontalpodautoscalers", "roles", "rolebindings", "serviceaccounts", "persistentvolumeclaims", "clusterroles", "clusterrolebindings"])
 
-export const DECORATED = new Set(["deployments", "statefulsets", "daemonsets", "replicasets", "services", "ingresses", "jobs", "horizontalpodautoscalers", "persistentvolumeclaims", "endpointslices", "httproutes", "grpcroutes", "nodes", "resourcequotas"])
+export const DECORATED = new Set(["deployments", "statefulsets", "daemonsets", "replicasets", "services", "ingresses", "jobs", "horizontalpodautoscalers", "persistentvolumeclaims", "endpointslices", "httproutes", "grpcroutes", "nodes", "resourcequotas", "roles", "rolebindings", "serviceaccounts", "clusterroles", "clusterrolebindings"])
 
 export function decorate(kind: string, table: Table, it: Items, scopeNs: string | undefined): Table {
   if (!DECORATED.has(kind)) return table

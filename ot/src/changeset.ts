@@ -5,12 +5,14 @@
 // An object is in one group only (the first that fits, in that order), so there is one file to edit per object. Pure, so it is tested.
 
 import { originOf } from "./provenance"
-import { baselineFor } from "./ws"
+import { baselineFor, comparableWith } from "./ws"
 
-export type Group = "Drifted" | "Hands" | "Helm"
+export type Group = "Drifted" | "Hands" | "Unverified" | "Pending" | "Helm"
 export const GROUPS: { dir: Group; label: string; color: string; hl: string }[] = [
   { dir: "Drifted", label: "Drifted changes", color: "violet", hl: "HmDrifted" },
   { dir: "Hands", label: "Hands changes", color: "red", hl: "HmHands" },
+  { dir: "Unverified", label: "Cannot compare", color: "grey", hl: "HmUnverified" },
+  { dir: "Pending", label: "Not released yet", color: "yellow", hl: "HmPending" },
   { dir: "Helm", label: "Helm changes", color: "blue", hl: "HmHelm" },
 ]
 
@@ -25,6 +27,8 @@ export function groupOf(obj: any, now: number, windowMs: number, chart?: any): G
   if (o.source === "release+hand") {
     const real = baselineFor(obj, chart)
     if (real && real.count > 0) return "Drifted" // however old: it is a standing difference, not an event
+    // a hand wrote in an object that something syncs (Flux, Terraform, a server-side Argo) and nothing here says what it wants: not "no difference", unknown
+    if (!comparableWith(obj, chart) && o.hand.some((h) => !h.created)) return "Unverified"
   }
   if (o.source === "hand") {
     if (!changedAfterCreation) return undefined // created by kubectl and not touched since: nothing changed

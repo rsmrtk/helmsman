@@ -138,7 +138,11 @@ export function editable(obj: any): any {
   return copy
 }
 
-export type FileInfo = { file: string; kind: string; name: string; ns?: string; text: string; marks: Mark[]; release?: string; source: string; handFields: string[] }
+// whether something can say what an object should be: a chart, or what the last apply sent. Without it (Flux, Terraform, a server-side sync) hm cannot tell a
+// difference from none, and says so instead of saying nothing differs.
+export const comparableWith = (obj: any, chart?: any) => !!chart || !!obj?.metadata?.annotations?.["kubectl.kubernetes.io/last-applied-configuration"]
+
+export type FileInfo = { file: string; kind: string; name: string; ns?: string; text: string; marks: Mark[]; release?: string; source: string; tool?: string; handFields: string[]; readonly?: boolean; pending?: { state: string; release: string; command: string } }
 
 export const fileOf = (kind: string, name: string) => `${kind}/${name}.yaml`
 
@@ -155,6 +159,7 @@ export function exportObject(kind: string, obj: any, chart?: any): FileInfo {
     marks: blameFor(obj, lines, chart),
     ...(o.release ? { release: o.release } : {}),
     source: o.source,
+    ...(o.tool ? { tool: o.tool } : {}),
     handFields: [...new Set(o.hand.map((h) => shortPath(h.path)))],
   }
 }
@@ -226,6 +231,15 @@ function assign(root: any, path: string, value: unknown): boolean {
   return false
 }
 
+// The fields a hand changed that the edit puts back to the chart's value: the ones whose ownership has to go back to the release.
+export function restoredPaths(live: any, edited: any, chart: any): string[] {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+  return [...new Set(originOf(live).hand.filter((h) => !h.created).map((h) => h.path))].filter((p) => {
+    const want = getPath(chart, p)
+    return want !== undefined && same(getPath(edited, p), want) && !same(getPath(live, p), want)
+  })
+}
+
 export type Baseline = { label: string; text: string; count: number }
 
 // `chart`: the object as the release's current revision renders it; `previous`: as the revision before it did; the last-applied annotation is read from the object.
@@ -244,7 +258,8 @@ export function baselineFor(obj: any, chart?: any, previous?: any, revision?: { 
     label = `the chart of ${o.release ? "release " + o.release : "its release"}${revision?.current ? ", revision " + revision.current : ""}`
     wanted = handPaths.map((path) => ({ path, value: getPath(chart, path) }))
   } else if (handPaths.length && lastApplied) {
-    label = "what kubectl apply last sent"
+    // Argo CD applies with kubectl and leaves the same annotation: what it last applied is what it wants
+    label = o.tool === "argo" ? "what Argo CD last applied" : o.tool ? `what ${o.tool} last applied` : "what kubectl apply last sent"
     wanted = handPaths.map((path) => ({ path, value: getPath(lastApplied, path) }))
   } else if (o.source === "release" && chart && previous) {
     label = `the previous revision${revision?.previous ? " " + revision.previous : ""} of release ${o.release ?? ""}`.trim()
