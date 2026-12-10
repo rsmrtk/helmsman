@@ -75,6 +75,8 @@ local function hhmm(t)
   return os.date("%H:%M", utc + offset + 0)
 end
 
+local line_notes = {} -- buffer -> line -> { was, now }; a Lua table, because vim.b turns integer keys into a list of nils
+
 local function mark(buf)
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   local rel = meta and relative(vim.api.nvim_buf_get_name(buf))
@@ -85,13 +87,37 @@ local function mark(buf)
   end
   local count = vim.api.nvim_buf_line_count(buf)
   -- who wrote a line is shown by the line's own colour and a note at its end, not in the margin: the margin is for what you change here
+  -- "created by kubectl-apply" on every line is noise once we know what differs: then only the changed lines carry a note, with was and now
+  local notes = line_notes[buf] or {}
+  local quiet = info.baseline ~= nil
   for _, m in ipairs(info.marks or {}) do
-    if m.line <= count and m.kind == "hand" then
-      vim.api.nvim_buf_set_extmark(buf, ns, m.line - 1, 0, {
-        line_hl_group = "HmHandLine",
-        virt_text = { { "   \u{270e} " .. (m.created and "created by " or "changed by hand: ") .. m.who .. " " .. hhmm(m.time) .. (m.chart and ("   chart: " .. m.chart) or ""), "HmHandText" } }, virt_text_pos = "eol",
-      })
+    if m.line <= count and m.kind == "hand" and not m.created then quiet = true end
+  end
+  local noted = {}
+  local function note(line, m)
+    local n = notes[line]
+    local chunks = {}
+    if m then
+      chunks[#chunks + 1] = { "   \u{270e} " .. (m.created and "created by " or "changed by hand: ") .. m.who .. " " .. hhmm(m.time) .. (m.chart and ("   chart: " .. m.chart) or ""), "HmHandText" }
+    else
+      chunks[#chunks + 1] = { "   \u{270e} changed", "HmHandText" }
     end
+    if not n and m and not m.created then chunks[#chunks + 1] = { "   (the old value is not recorded anywhere)", "Comment" } end
+    if n then
+      chunks[#chunks + 1] = { "   was ", "Comment" }
+      chunks[#chunks + 1] = { n.was, "HmSumWas" }
+      chunks[#chunks + 1] = { "  \u{2192}  now ", "Comment" }
+      chunks[#chunks + 1] = { n.now, "HmSumNow" }
+      chunks[#chunks + 1] = { "   SPACE r puts it back", "Comment" }
+    end
+    vim.api.nvim_buf_set_extmark(buf, ns, line - 1, 0, { line_hl_group = "HmHandLine", virt_text = chunks, virt_text_pos = "eol" })
+    noted[line] = true
+  end
+  for _, m in ipairs(info.marks or {}) do
+    if m.line <= count and m.kind == "hand" and not (quiet and m.created and not notes[m.line]) then note(m.line, m) end
+  end
+  for line in pairs(notes) do
+    if line <= count and not noted[line] then note(line, nil) end
   end
   -- how many blocks still differ: counted live, so after SPACE r or the button the bar says so
   local differing = vim.b[buf].hm_hunks
@@ -551,6 +577,22 @@ local function inline(buf)
   -- the words under the first line describe the cluster against the release (the file as hm wrote it), so your own edits do not rewrite them
   local cluster = orig_lines(rel) or new
   local clusterlist = old and vim.diff(table.concat(old, "\n") .. "\n", table.concat(cluster, "\n") .. "\n", { result_type = "indices", algorithm = "patience" }) or nil
+  -- per line: what the value was in the release or the last apply, and what it is now; mark() writes it at the end of the line
+  local notes = {}
+  for _, h in ipairs(list or {}) do
+    local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+    -- a glyph in the margin on the first row of each block: a click on it opens the popup with the Rollback button
+    pcall(vim.api.nvim_buf_set_extmark, buf, ins, math.max(cb > 0 and sb or sb, 1) - 1, 0, { sign_text = "\u{21a9}", sign_hl_group = "HmHandText", priority = 90 })
+    if cb == 0 then
+      notes[math.max(sb, 1)] = { was = value_of(old[sa], ca - 1), now = "(removed)" }
+    else
+      for r = sb, sb + cb - 1 do
+        local o = (r - sb) < ca and old[sa + (r - sb)] or nil
+        if not new[r]:match("^%s*resourceVersion:") then notes[r] = { was = o and value_of(o, 0) or "(not there)", now = value_of(new[r], 0) } end -- the server renumbers it on every write: never a hand's change
+      end
+    end
+  end
+  line_notes[buf] = list and notes or nil
   summary(buf, info, clusterlist, old, cluster)
   pcall(mark, buf)
   if not shown or not old then return end
