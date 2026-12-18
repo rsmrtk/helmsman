@@ -1,3 +1,4 @@
+import { profLog } from "./prof"
 import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { smoothCursor } from "./smooth-scroll"
 import { createStore } from "solid-js/store"
@@ -9,9 +10,10 @@ import { homedir } from "node:os"
 import path from "node:path"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { runInteractive } from "./shims"
+import { inputBlocked, isHandedOver, runInteractive } from "./shims"
 import { spawn } from "node:child_process"
-import { aws, explain, helm, kubectl, streamLogs } from "./kube"
+import { track } from "./procs"
+import { aws, callGuard, explain, helm, kubectl, streamLogs } from "./kube"
 import { buildXray, flatten, initialCollapsed, rollup, XRAY_KINDS, type XLine, type XNode } from "./xray"
 import { pulseLines, summarize, type Pulse, type Tone } from "./pulse"
 import { popeyeReport } from "./popeye"
@@ -20,7 +22,9 @@ import { secretLines } from "./secrets"
 import { offsetAt, position, thumb } from "./scrollbar"
 import { hintLine, hintsFor } from "./hints"
 import { dataLines, valueText } from "./secret-lines"
-import { DB_HELP, DB_SQL, dbReport, parseSections } from "./db"
+import { DB_HELP, DB_SQL, absent, dbReport, parseSections } from "./db"
+import { restFor } from "./calls"
+import { loadIndexFile, saveIndex } from "./indexdisk"
 import { alignDescribe } from "./align"
 import { selectorCandidates, selectorPatch, selectorText, type Candidate } from "./fix"
 import { CloudHm } from "./cloud"
@@ -45,7 +49,7 @@ import { cachedManifest, parseReleaseRows, parseReleaseTable, parseSecretNames, 
 import { editorCommand, ensureNvimConfig, kittyBinary, NVIM_APPNAME, nvimAvailable } from "./nvimconfig"
 import { exportObject, restoredPaths, type FileInfo } from "./ws"
 import { groupItems, nodeSummary, pluralOf, primaryOf, ref, relations, scoped, trace, type Items, type Rel } from "./graph"
-import { categoryTable, CATEGORIES, clusterWideTable, contextsTable, groupEvents, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, statsOf, SYNTHETIC, titleOfKind, type Stats } from "./pages"
+import { type DbState, categoryTable, CATEGORIES, clusterWideTable, contextsTable, groupEvents, decorate, DECORATED, homeTable, nsHomeTable, ORIGIN_KINDS, statsOf, SYNTHETIC, titleOfKind, type Stats } from "./pages"
 import { CARD_ROWS, cardLines, cardsOf, cardWidth, contextCards, listCards, namespaceCards, type Ctx, type Tone as CardTone } from "./cards"
 import { clusterIcon, clusterPlace } from "./icons"
 import { rolloutReport } from "./rollout"
@@ -189,7 +193,12 @@ export function App(props: { start?: string } = {}) {
   let secretData: Record<string, string> | undefined
   const [rawLogs, setRawLogs] = createSignal(false) // logs as the container wrote them, not as read
   const [hscroll, setHscroll] = createSignal(0) // columns a text page is scrolled to the right
-  const [wrap, setWrap] = createSignal(false)
+  // Long lines: logs wrap by default (a log line is rarely read cut off at the screen edge), other text pages scroll sideways. `w` flips either.
+  const [wrapChoice, setWrapChoice] = createSignal<boolean | undefined>(undefined)
+  const wrap = () => {
+    const v = view()
+    return wrapChoice() ?? (v.type === "text" && !!v.logCtx)
+  }
   // xray: the tree, which nodes are folded, and whether the next load is the first (it picks the initial folds)
   const [xrayRoots, setXrayRoots] = createSignal<XNode[]>([])
   const [folded, setFolded] = createSignal<Set<string>>(new Set())
@@ -419,7 +428,8 @@ export function App(props: { start?: string } = {}) {
         const all = await loadIndex()
         if (key !== loadKey()) return
         if (v.kind === "home") {
-          setTable(homeTable(all, triageCounts(all), (all.namespaces ?? []).length, drifted()))
+          probeDb()
+          setTable(homeTable(all, triageCounts(all), (all.namespaces ?? []).length, drifted(), dbState()))
         } else if (v.kind === "clusterwide") {
           const counts = await loadWideCounts()
           if (key !== loadKey()) return
@@ -667,6 +677,7 @@ export function App(props: { start?: string } = {}) {
   })
 
   const timer = setInterval(() => {
+    if (isHandedOver()) return // an editor or a shell has the terminal: nothing is refreshed behind it
     beat++
     const heavy = view().type === "xray" || view().type === "pulse"
     // text screens are read once: logs stream by themselves, and a report (or an import) must not run again every 3 s
@@ -675,10 +686,10 @@ export function App(props: { start?: string } = {}) {
       return v.type === "text" && v.name === "triage"
     })()
     if (view().type !== "resources" && (view().type !== "text" || liveText) && (!heavy || beat % 3 === 0)) void fetchTable(view(), loadKey())
-    refreshLoad()
+    if (beat % 2 === 0) refreshLoad() // the CPU and memory bars at a 6 s beat: nodes and metrics were asked every 3 s, the busiest repeated reads in the profile
     // keep what is wrong current in the header and on the incident timeline, whatever page you are on: every ~6 s while an incident is
     // open, every ~12 s otherwise
-    if (cluster() && beat % (active() ? 2 : 4) === 0) void refreshIndex(cluster() ?? "").catch(() => undefined)
+    if (cluster() && beat % (active() ? 2 : 4) === 0 && indexRested()) void refreshIndex(cluster() ?? "").catch(() => undefined)
     if (beat % 20 === 0) void warm()
   }, 3000)
   onCleanup(() => clearInterval(timer))
@@ -805,7 +816,7 @@ export function App(props: { start?: string } = {}) {
     }
     if (!wrap()) return all
     // Soft wrap, as `w`: long log lines continue on the next row.
-    const width = Math.max(10, inner() - 2)
+    const width = Math.max(10, inner() - 4) // what a row really holds beside the scrollbar: a wider chunk overflows and slides sideways under a horizontal swipe
     return all.flatMap((line) => {
       if (line.length <= width) return [line]
       const parts: string[] = []
@@ -1233,7 +1244,7 @@ export function App(props: { start?: string } = {}) {
     if (forwards().some((f) => f.local === local)) return notify(`localhost:${local} is already forwarded here: stop it with :pf first`, "error")
     const args = [...(cluster() ? [`--context=${cluster()}`] : []), "-n", forNs, "port-forward", pod, `${local}:${remotePort}`]
     guard({ action: "portforward", kind: "pods", name: pod, namespace: forNs, detail: `localhost:${local} to ${pod}:${remotePort}` }, undefined, () => {
-    const child = spawn("kubectl", args, { stdio: ["ignore", "pipe", "pipe"] })
+    const child = track(spawn("kubectl", args, { stdio: ["ignore", "pipe", "pipe"] }))
     let stderr = ""
     let up = false
     let stopped = false
@@ -1497,7 +1508,7 @@ export function App(props: { start?: string } = {}) {
           // live: while the editor is open the cluster is read again every few seconds and the session follows it (see syncSession)
           let busy = false
           const tick = async () => {
-            if (busy || !session) return
+            if (busy || !session || callGuard.heldOff(ctx)) return // a cluster that is not answering is left alone until it does
             busy = true
             try {
               const again = await load(true)
@@ -1786,10 +1797,26 @@ export function App(props: { start?: string } = {}) {
     }
   }
 
+  // What was read last time, from disk, shown at once with its age until the first real read of this run lands.
+  const [staleAt, setStaleAt] = createSignal<number | undefined>()
+  let savedAt = 0
+  const seedFromDisk = (key: string) => {
+    if (indexCache?.key === key) return
+    const old = loadIndexFile(key)
+    if (!old) return
+    indexCache = { key, at: old.at, items: old.items }
+    setStaleAt(old.at)
+    setBadge(triageCounts(old.items))
+    setStats(statsOf(old.items))
+  }
+  let indexTook = 0
+  let indexEnd = 0
+  const indexRested = () => Date.now() - indexEnd >= restFor(indexTook)
   const refreshIndex = (key: string): Promise<Items> => {
     if (indexBusy && indexBusy.key === key) return indexBusy.run
     const ctx = cluster() || undefined
     const read = (kinds: string, extra: string[] = ["-A"]) => kubectl(["get", kinds, ...extra, "-o", "json"], ctx).then((t) => (JSON.parse(t).items ?? []) as any[])
+    const t0 = performance.now()
     const run = (async () => {
       // who wrote each object people change is slow to move and the heaviest thing read (every object with its managed fields): it is read again at most every 30 s
       const reuse = trackedRaw && trackedRaw.key === key && Date.now() - trackedRaw.at < TRACKED_EVERY_MS ? trackedRaw.items : undefined
@@ -1817,6 +1844,8 @@ export function App(props: { start?: string } = {}) {
       items.origins = reuse ? originsOf(reuse) : indexCache?.key === key ? (indexCache.items.origins ?? []) : []
       items.events_total = eventNames.split("\n").map((l) => l.trim()).filter(Boolean).map((ns) => ({ metadata: { namespace: ns } }))
       indexCache = { key, at: Date.now(), items }
+      setStaleAt(undefined)
+      if (Date.now() - savedAt > 30_000) { savedAt = Date.now(); setTimeout(() => saveIndex(key, savedAt, items), 0) } // not on the beat of the read, and not more than every 30 s
       setBadge(triageCounts(items)) // what is wrong is in the header of every page
       setStats(statsOf(items))
       setUpSince(upSince(items.nodes ?? []))
@@ -1834,6 +1863,9 @@ export function App(props: { start?: string } = {}) {
       }
       return items
     })().finally(() => {
+      indexTook = performance.now() - t0
+      indexEnd = Date.now()
+      profLog(`index ${indexTook.toFixed(0)} ms`)
       if (indexBusy?.run === run) indexBusy = undefined
     })
     indexBusy = { key, run }
@@ -1846,7 +1878,7 @@ export function App(props: { start?: string } = {}) {
     const key = cluster() ?? ""
     const c = indexCache
     if (!fresh && c && c.key === key) {
-      if (Date.now() - c.at > 4000) void refreshIndex(key).catch(() => undefined)
+      if (Date.now() - c.at > 4000 && indexRested()) void refreshIndex(key).catch(() => undefined)
       return Promise.resolve(c.items)
     }
     return refreshIndex(key)
@@ -1864,8 +1896,8 @@ export function App(props: { start?: string } = {}) {
   }
 
   // warm it as soon as there is a cluster, so the first page is instant
-  if (cluster()) void loadIndex().catch(() => undefined)
-  createEffect(on(cluster, (c) => { if (c) void loadIndex().catch(() => undefined) }, { defer: true }))
+  if (cluster()) { seedFromDisk(cluster()!); void loadIndex().catch(() => undefined) }
+  createEffect(on(cluster, (c) => { if (c) { seedFromDisk(c); void loadIndex().catch(() => undefined) } }, { defer: true }))
 
   const findObject = (it: Items, kind: string, row: Row) => (it[kind] ?? []).find((o) => o.metadata?.name === row.name && (CLUSTER_SCOPED.has(kind) || o.metadata?.namespace === rowNs(row)))
 
@@ -2363,6 +2395,36 @@ export function App(props: { start?: string } = {}) {
     })
   }
 
+  // A short probe for the home page, at most once a minute: is the database there, and does it answer?
+  const [dbState, setDbState] = createSignal<DbState | undefined>()
+  let dbProbeAt = 0
+  let dbProbeKey = ""
+  const dbCommand = (): string[] => {
+    const dir = process.env.HM_CONFIG_DIR ?? path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config"), "hm")
+    try {
+      const doc = Bun.YAML.parse(readFileSync(path.join(dir, "db.yaml"), "utf8")) as { command?: unknown }
+      return Array.isArray(doc?.command) ? doc.command.map(String) : []
+    } catch {
+      return []
+    }
+  }
+  const probeDb = () => {
+    const key = cluster() ?? ""
+    if (key === dbProbeKey && Date.now() - dbProbeAt < 60_000) return
+    const command = dbCommand()
+    if (!command.length) return
+    dbProbeKey = key
+    dbProbeAt = Date.now()
+    execFile(command[0]!, command.slice(1), { env: { ...process.env, ARGS: `-B -e "SELECT 1"` }, timeout: 15_000 }, (error, stdout, stderr) => {
+      if (dbProbeKey !== key) return
+      const text = (stderr || error?.message || "").trim()
+      if (!error) setDbState({ state: "ok" })
+      else if (absent(text)) setDbState({ state: "absent" })
+      else setDbState({ state: "error", text: "✖ " + (text.split("\n").filter(Boolean).slice(-1)[0] ?? "does not answer").slice(0, 160) })
+    })
+  }
+  createEffect(on(cluster, () => setDbState(undefined), { defer: true }))
+
   const dbScreen = () =>
     openText("db", "database", async () => {
       const dir = process.env.HM_CONFIG_DIR ?? path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config"), "hm")
@@ -2380,6 +2442,7 @@ export function App(props: { start?: string } = {}) {
       for (let i = 0; i < 3 && /Too many connections/.test(result.out + result.err); i++) result = await run()
       const sections = parseSections(result.out)
       if (!Object.keys(sections).length) {
+        if (absent(result.err + result.out)) return [`${MARK.head}DATABASE`, `${MARK.muted}no database in this environment right now (not created or already deleted)`, `${MARK.muted}${result.err.trim().split("\n").slice(-1)[0]?.slice(0, 200) ?? ""}`].join("\n")
         const full = /Too many connections/.test(result.err + result.out)
         return [`${MARK.head}DATABASE`, `${MARK.error}${full ? "the database refuses even this connection: Too many connections. It is full; the connections are held by something." : "the command returned no result"}`, `${MARK.muted}${result.err.trim().split("\n").slice(-3).join(" ").slice(0, 240)}`].join("\n")
       }
@@ -2772,6 +2835,7 @@ export function App(props: { start?: string } = {}) {
   }
 
   const handleKey = (evt: { name?: string; sequence?: string; ctrl?: boolean; shift?: boolean; meta?: boolean; preventDefault(): void; stopPropagation(): void }) => {
+    if (inputBlocked()) return // keys typed into the editor that just closed (a second Enter) are not for hm
     if (cloudOpen() || confirmReq()) return // the cloud screen or the confirmation on top has the keyboard
     if (picker()) return
     if (evt.name === "escape") {
@@ -2930,7 +2994,7 @@ export function App(props: { start?: string } = {}) {
     }
     if (seq === "w" && v.type === "text") {
       setHscroll(0)
-      setWrap((value) => !value)
+      setWrapChoice(!wrap())
       return say(wrap() ? "Wrap on" : "Wrap off")
     }
     if (name === "home" || seq === "g") return jump("top")
@@ -3083,6 +3147,7 @@ export function App(props: { start?: string } = {}) {
       onExit: () => dialog.clear(),
       onTheme: () => setPicker("themes"),
       badge: badge(),
+      cachedAt: staleAt(),
       drifted: drifted(),
       cost: costChip(loadCostRates()[cluster() || i?.context || ""], upFrom()),
       onDrifted: () => void changesSession(),
@@ -3143,11 +3208,10 @@ export function App(props: { start?: string } = {}) {
   const viewportCols = () => Math.max(10, inner() - 4) // the line gives two cells to the scrollbar
   const widest = createMemo(() => lines().reduce((m, l) => Math.max(m, l.length), 0))
   const maxH = () => Math.max(0, widest() - viewportCols())
-  const H_THUMB = 8 // the horizontal thumb is a short grip, not a block as long as the share of the line that shows
   const hbar = () => {
     if (view().type !== "text" || wrap()) return undefined
-    const t = thumb(widest(), viewportCols(), hscroll(), Math.max(0, CW() - 2), H_THUMB)
-    return t ? { ...t, onPick: (cell: number) => setHscroll(offsetAt(widest(), viewportCols(), Math.max(0, CW() - 2), cell, H_THUMB)) } : undefined
+    const t = thumb(widest(), viewportCols(), hscroll(), Math.max(0, CW() - 2))
+    return t ? { ...t, onPick: (cell: number) => setHscroll(offsetAt(widest(), viewportCols(), Math.max(0, CW() - 2), cell)) } : undefined
   }
   const bottomBorder = (): JSX.Element => chromeBottomBorder({ width: CW(), color: frameColor(), bar: hbar() })
 
@@ -3386,6 +3450,8 @@ export function App(props: { start?: string } = {}) {
     const hs = hscroll()
     const vt = thumb(lines().length, bodyRows(), textStart(), bodyRows())
     const bar = vt ? { thumb: index >= vt.start && index < vt.start + vt.size } : undefined
+    // the cells a row holds: the scrollbar column takes four, and a line cut at the full width would overflow and slide sideways under a horizontal swipe
+    const fit = bar ? inner() - 3 : inner()
     // a key of the secret: its size (or its value, once shown) and a button that shows or hides it
     if (v.type === "text" && v.name === "secretd") {
       const key = dataLines(text() ?? "").get(textStart() + index)
@@ -3416,12 +3482,12 @@ export function App(props: { start?: string } = {}) {
       // the line the cursor is on (triage): a bar in the colour of how bad it is, with dark text, like any selected row
       const here = isTriage() && textStart() + index === cursorLine()
       const barColor = tone === "error" ? PAL.orangeRed : tone === "warn" ? PAL.darkOrange : PAL.sky
-      return sideLine(<span style={{ fg: here ? PAL.black : fg, bg: here ? barColor : undefined, bold: tone === "head" || here }}>{pad(" " + shown.slice(hs), inner())}</span>, undefined, bar)
+      return sideLine(<span style={{ fg: here ? PAL.black : fg, bg: here ? barColor : undefined, bold: tone === "head" || here }}>{pad(" " + shown.slice(hs), fit)}</span>, undefined, bar)
     }
     if (v.type === "text" && v.name === "popeye") {
       const t = line.trimStart()
       const fg = t.startsWith("✖") ? PAL.orangeRed : t.startsWith("!") ? PAL.darkOrange : t.startsWith("✓") ? PAL.navajo : t.startsWith("·") || /^POP-\d+/.test(t) ? PAL.slate : /^[A-Z][A-Z ]+(\s|$)/.test(line) && !line.startsWith(" ") ? PAL.aqua : line.startsWith("  ") && !line.startsWith("   ") ? PAL.white : PAL.sky
-      return sideLine(<span style={{ fg, bold: !line.startsWith(" ") }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
+      return sideLine(<span style={{ fg, bold: !line.startsWith(" ") }}>{pad(" " + line.slice(hs), fit)}</span>, undefined, bar)
     }
     // all containers: the name of the container a line came from has its own colour, the same one every time
     const level = v.type === "text" && v.logCtx ? levelOf(line) : undefined
@@ -3432,13 +3498,13 @@ export function App(props: { start?: string } = {}) {
       return sideLine(
         <>
           <span style={{ fg: containerColor(from, (v as Extract<View, { type: "text" }>).logCtx!.names), bold: true }}>{" " + tag}</span>
-          <span style={{ fg: levelColor }}>{pad(line.slice(tag.length), inner() - tag.length - 1)}</span>
+          <span style={{ fg: levelColor }}>{pad(line.slice(tag.length), fit - tag.length - 1)}</span>
         </>,
         undefined,
         bar,
       )
     }
-    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: levelColor }}>{pad(" " + line.slice(hs), inner())}</span>, undefined, bar)
+    if (v.type !== "text" || v.name !== "yaml") return sideLine(<span style={{ fg: levelColor }}>{pad(" " + line.slice(hs), fit)}</span>, undefined, bar)
     // Clip across segments so a long line never pushes the frame's edge out.
     let room = inner() - 1
     const parts = yamlSegments(line.slice(hs)).flatMap((segment) => {

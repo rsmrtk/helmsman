@@ -314,6 +314,8 @@ export function problems(it: Items, kind: string, o: any, now = new Date()): Pro
     case "ingresses": {
       const created = o.metadata?.creationTimestamp
       for (const b of backendsOfIngress(o)) {
+        // an AWS load balancer action (redirect, fixed response) is named like a service but is not one: the annotation defines it
+        if (`alb.ingress.kubernetes.io/actions.${b.svc}` in (o.metadata?.annotations ?? {})) continue
         const svc = find(it, "services", ns, b.svc)
         if (!svc) add(1, `backend ${b.svc} not found`, "the service named in the ingress does not exist in this namespace")
         else {

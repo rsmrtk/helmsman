@@ -1,3 +1,6 @@
+import { track } from "./procs"
+import { createCallGuard, createMemo } from "./calls"
+import { profTime } from "./prof"
 import { execFile, spawn } from "node:child_process"
 import { kubeNodesTable, kubePodsTable } from "./kube-hm"
 import { buildLogin, pluginOf, type Login } from "./login"
@@ -85,7 +88,20 @@ async function loginFor(context?: string): Promise<Login | null> {
   return entry.login
 }
 
-export async function kubectl(args: string[], context?: string): Promise<string> {
+// Reads are shared, limited and held off while a cluster does not answer (calls.ts); changes pass straight through.
+export const callGuard = createCallGuard()
+
+const slowToChange = createMemo(30_000)
+export function kubectl(args: string[], context?: string): Promise<string> {
+  if (args[0] === "config" && args[1] !== "view") slowToChange.clear() // use-context and friends change what the cached answers describe
+  if ((args[0] === "config" && args[1] === "view") || args[0] === "version") return slowToChange.get(`${context ?? ""}\0${args.join(" ")}`, () => kubectlGuarded(args, context))
+  return kubectlGuarded(args, context)
+}
+function kubectlGuarded(args: string[], context?: string): Promise<string> {
+  return callGuard.call(context, args, () => profTime(`kubectl ${args.slice(0, 3).join(" ")}`, () => kubectlRaw(args, context)))
+}
+
+async function kubectlRaw(args: string[], context?: string): Promise<string> {
   // `config` is about the kubeconfig itself: it must see the real one (the plugin and its arguments), not the token copy
   const login = args[0] === "config" ? null : await loginFor(context)
   if (login) {
@@ -388,7 +404,7 @@ export function streamLogs(
   const args = ["logs", "-f", q.pod, "-n", q.namespace, "--tail", String(q.tail ?? 400)]
   if (q.container) args.push("-c", q.container)
   if (q.timestamps) args.push("--timestamps")
-  const child = spawn("kubectl", q.context ? [`--context=${q.context}`, ...args] : args, { stdio: ["ignore", "pipe", "pipe"] })
+  const child = track(spawn("kubectl", q.context ? [`--context=${q.context}`, ...args] : args, { stdio: ["ignore", "pipe", "pipe"] }))
   let rest = ""
   let err = ""
   let stopped = false

@@ -19,6 +19,7 @@ import {
   favouriteOf,
 } from "./chrome"
 import { PAL, defaultSort, filterRows, isRightAligned, sortRows, toTable, type Row, type Sort, type Table } from "./model"
+import { absent } from "./db"
 import { Picker, type PickerItem } from "./picker"
 import { themeNames, nextTheme, setTheme, themeName } from "./theme"
 import { VERSION, runInteractive, useClipboard, useDialog, useSDK, useTheme, useToast } from "./shims"
@@ -691,7 +692,8 @@ export function CloudHm(props: { onClose?: () => void; initial?: Provider }) {
         </>,
       )
     }
-    const block = [middle("✖  " + raw.split("\n")[0], { fg: PAL.orangeRed, bold: true }), middle("", { fg: PAL.white }), middle(hint, { fg: PAL.slate })]
+    const gone = absent(raw)
+    const block = [middle(gone ? "·  not in this account right now" : "✖  " + raw.split("\n")[0], { fg: gone ? PAL.slate : PAL.orangeRed, bold: !gone }), middle("", { fg: PAL.white }), middle(hint, { fg: PAL.slate })]
     const above = Math.max(0, Math.floor((bodyRows() + 1 - block.length) / 3))
     return [...padLines(above), ...block, ...padLines(Math.max(0, bodyRows() + 1 - block.length - above))]
   }

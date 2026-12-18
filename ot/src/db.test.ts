@@ -50,3 +50,18 @@ test("a healthy database says so, and an empty answer does not crash", () => {
   expect(text).toContain("nobody waits")
   expect(() => dbReport({}, it)).not.toThrow()
 })
+
+test("a missing instance is absent, a refusal is not", async () => {
+  const { absent } = await import("./db")
+  expect(absent("An error occurred (DBInstanceNotFound) when calling DescribeDBInstances")).toBe(true)
+  expect(absent("ERROR 1040: Too many connections")).toBe(false)
+})
+
+test("the home row of the database is grey when absent, red when it refuses, plain when it answers", async () => {
+  const { homeTable } = await import("./pages")
+  const { rowTone } = await import("./model")
+  const row = (db?: any) => { const t = homeTable({}, undefined, 1, 0, db); return { t, r: t.rows.find((x) => x.name === "database")! } }
+  let x = row({ state: "absent" }); expect(rowTone(x.t, x.r)).toBe("muted")
+  x = row({ state: "error", text: "✖ Too many connections" }); expect(rowTone(x.t, x.r)).toBe("error")
+  x = row({ state: "ok" }); expect(rowTone(x.t, x.r)).toBe("ok")
+})

@@ -201,6 +201,7 @@ export function rowTone(table: Table, row: Row, kind?: string): RowTone {
   // a problem lights the whole row in the theme's colour for it, whatever else the row says
   const severity = problemSeverity(table, row)
   if (severity) return severity
+  if ((row.cells[1] ?? "").startsWith("· ")) return "muted" // a thing that is not there right now
   const status = row.cells[table.columns.indexOf("STATUS")] ?? ""
   if (status) {
     if (/terminating/i.test(status)) return "drift"

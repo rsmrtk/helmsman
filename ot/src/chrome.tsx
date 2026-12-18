@@ -80,6 +80,7 @@ export function headerLine(input: {
   /** replaces the `k8s <version>` text */
   detail?: string
   /** what is wrong right now, on every page: who feels it, what is degraded, what cleared lately */
+  cachedAt?: number // the numbers come from the last run, read at this time, until the first read of this run lands
   badge?: { level: "broken" | "degraded" | "recovering" | "healthy"; users: number; degraded: number; cleared: number; clearFor: number }
   /** objects of a release whose value differs from the release's chart: a click on the line opens them */
   drifted?: number
@@ -110,7 +111,8 @@ export function headerLine(input: {
     // always there once the cluster has been read, so "is something wrong?" never depends on the absence of a mark
     const badge = !b ? "" : b.level === "broken" ? `✖ ${b.users} broken${b.degraded ? `  ▲ ${b.degraded}` : ""}` : b.level === "degraded" ? `▲ ${b.degraded} degraded` : b.level === "recovering" ? `↻ recovering ${Math.round(b.clearFor / 1000)}s` : "● ok"
     const drift = driftChip(input.drifted)
-    const plain = `${chip ? ` ${chip}   ` : ""}${input.context}  ${mode}   ${k8s}   v${input.app}${badge ? "   " + badge : ""}${drift ? "   " + drift : ""}${input.cost ? "   " + input.cost : ""}`
+    const cached = input.cachedAt ? `◌ from ${new Date(input.cachedAt).toTimeString().slice(0, 5)}, refreshing` : ""
+    const plain = `${chip ? ` ${chip}   ` : ""}${input.context}  ${mode}   ${k8s}   v${input.app}${badge ? "   " + badge : ""}${drift ? "   " + drift : ""}${input.cost ? "   " + input.cost : ""}${cached ? "   " + cached : ""}`
     return (
       <text wrapMode="none" onMouseUp={drift && input.onDrifted ? click(input.onDrifted) : undefined}>
         <span>{centred(plain)}</span>
@@ -121,6 +123,7 @@ export function headerLine(input: {
         {badge ? <span style={{ fg: b!.level === "broken" ? PAL.orangeRed : b!.level === "healthy" ? PAL.navajo : PAL.darkOrange, bold: true }}>{"   " + badge}</span> : null}
         {drift ? <span style={{ fg: PAL.purple, bold: true }}>{"   " + drift}</span> : null}
         {input.cost ? <span style={{ fg: PAL.darkOrange }}>{"   " + input.cost}</span> : null}
+        {cached ? <span style={{ fg: PAL.slate }}>{"   " + cached}</span> : null}
       </text>
     )
   }

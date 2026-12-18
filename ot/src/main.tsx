@@ -52,6 +52,20 @@ try {
   process.exit(2)
 }
 
+// A crash, a kill or a closed window must not leave the terminal in mouse mode: the shell would then print every mouse move as text
+// (^[[<35;97;15M). Written on every way out; harmless when the screen was already restored.
+if (process.stdout.isTTY) {
+  const { writeSync } = await import("node:fs")
+  const reset = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l"
+  process.on("exit", () => {
+    try {
+      writeSync(1, reset)
+    } catch {}
+  })
+  for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(sig, () => process.exit(0))
+}
+;(await import("./prof")).startLoopMonitor()
+
 const { render } = await import("@opentui/solid")
 const { App } = await import("./app")
 

@@ -85,6 +85,11 @@ describe("what is wrong, even when the pods are green", () => {
     const notReady = groupItems([pod("p", { app: "checkout" }, undefined, false), svc({ app: "checkout" })])
     expect(flags(notReady, "services", notReady.services![0])[0]).toContain("none ready")
   })
+  test("an AWS load balancer action is not a missing service", () => {
+    const redirect = { kind: "Ingress", metadata: { ...meta("web-redirect"), annotations: { "alb.ingress.kubernetes.io/actions.apex-redirect": "{}" } }, spec: { ingressClassName: "alb", rules: [{ host: "example.com", http: { paths: [{ path: "/", backend: { service: { name: "apex-redirect", port: { name: "use-annotation" } } } }] } }] } }
+    expect(flags(groupItems([redirect]), "ingresses", redirect)).toEqual([])
+  })
+
   test("an ingress whose backend is missing, has a wrong port, or has nobody behind it", () => {
     expect(flags(groupItems([ing]), "ingresses", ing)).toEqual(["backend checkout not found"])
     const wrongPort = groupItems([{ ...svc({ app: "checkout" }), spec: { selector: { app: "checkout" }, ports: [{ port: 9999 }] } }, p1])

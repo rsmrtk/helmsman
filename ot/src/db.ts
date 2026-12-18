@@ -15,6 +15,9 @@ export const DB_SQL = [
   "SELECT 1 AS section_threads; SELECT id AS thread, SUBSTRING_INDEX(host, ':', 1) AS ip FROM information_schema.processlist;",
 ].join(" ")
 
+// An answer that says the thing is simply not there (a stopped environment, a deleted instance) is not a failure: grey, no retry.
+export const absent = (text: string): boolean => /NotFound|does not exist|not found|No such|could not be found|Could not resolve host|Name or service not known/i.test(text)
+
 export type Section = { columns: string[]; rows: string[][] }
 
 // mysql -B prints tab-separated sets one after another; a `section_x` header opens a part (its single value row is skipped).

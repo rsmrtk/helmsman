@@ -111,7 +111,13 @@ export function categoryTable(it: Items, id: string, gateway: boolean, now = new
   }
 }
 
-export function homeTable(it: Items, problems: { users: number; degraded: number; cleared?: number; level?: "broken" | "degraded" | "recovering" | "healthy"; clearFor?: number } | undefined, namespaces: number, drifted = 0): Table {
+// What a quick probe of the configured database said: it is not there (grey), it answers, or it is there and refuses (red, with the reason).
+export type DbState = { state: "absent" | "ok" | "error"; text?: string }
+const DB_WHAT = "connections, open transactions, who waits for whom, and which pod each client is"
+export const dbRow = (db?: DbState): [string, string] =>
+  !db || db.state === "ok" ? [DB_WHAT, ""] : db.state === "absent" ? ["· no database in this environment right now", ""] : [`${db.text ?? "does not answer"}`, `${RANK_MARK[1]} 1`]
+
+export function homeTable(it: Items, problems: { users: number; degraded: number; cleared?: number; level?: "broken" | "degraded" | "recovering" | "healthy"; clearFor?: number } | undefined, namespaces: number, drifted = 0, db?: DbState): Table {
   const total = problems ? problems.users + problems.degraded : 0
   const mark = problems?.users ? RANK_MARK[1] : RANK_MARK[2]
   return {
@@ -121,7 +127,7 @@ export function homeTable(it: Items, problems: { users: number; degraded: number
       { name: "changes", cells: [withIcon("changes", "Changes"), "opens in the editor what changed: drifted from a release, by hand, by a release", drifted ? `${RANK_MARK[3]} ${drifted}` : ""] }, // the same count as the card: values compared with the charts
       { name: "namespaces", cells: [withIcon("namespaces", "Namespaces"), namespaces < 0 ? "reading the cluster..." : plural(namespaces, "namespace", "namespaces"), ""] },
       { name: "nodes", cells: [withIcon("nodes", "Nodes"), namespaces < 0 ? "reading the cluster..." : plural(count(it, "nodes"), "node", "nodes"), problemCell(it, ["nodes"])] },
-      { name: "database", cells: [withIcon("database", "Database"), "connections, open transactions, who waits for whom, and which pod each client is", ""] },
+      { name: "database", cells: [withIcon("database", "Database"), ...dbRow(db)] },
       { name: "clusterwide", cells: [withIcon("clusterwide", "Cluster-wide"), "volumes, storage classes, ingress classes, roles, webhooks, CRDs", ""] },
     ],
   }

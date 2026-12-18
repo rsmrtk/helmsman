@@ -21,7 +21,7 @@ o.updatetime = 300
 o.swapfile = false -- a crashed session must not greet the next one with "swap file exists"
 o.backup = false
 o.writebackup = false
-o.confirm = true -- :q on a changed file asks instead of refusing
+o.confirm = false -- a prompt is drawn invisibly under noice (an empty Cmdline box): refuse with a message instead
 
 local ws = vim.env.HM_WS
 if ws and ws ~= "" then vim.cmd.cd(vim.fn.fnameescape(ws)) end -- the tree is rooted at the session, wherever hm was started
@@ -207,9 +207,10 @@ if not vim.env.HM_NO_PLUGINS then
           default_component_configs = { indent = { with_markers = true, with_expanders = true, expander_collapsed = "\u{f054}", expander_expanded = "\u{f078}" }, name = { trailing_slash = false } },
           window = { width = 36, mappings = { ["<space>"] = "none", ["s"] = "none", ["S"] = "none", ["t"] = "none", ["w"] = "none", ["q"] = function() quit() end } }, -- no keys that open a split or a tab: they break the layout
           filesystem = {
-            follow_current_file = { enabled = true },
+            -- off: it re-opens the folder of the open file at every refresh, so a folder you closed opened again by itself
+            follow_current_file = { enabled = false },
             filtered_items = { hide_dotfiles = true, hide_gitignored = false },
-            use_libuv_file_watcher = true,
+            use_libuv_file_watcher = false, -- the live sync below redraws the tree when hm says something changed; a second watcher only doubled the redraws
             components = {
               -- in the Changes session the top folders are the groups: their own name, count and colour, and everything under them in that colour
               name = function(config, node, state)
@@ -378,10 +379,15 @@ local function panel(name, place, size, fill)
   p.refresh = function()
     if not vim.api.nvim_buf_is_valid(buf) then return end
     local lines, targets = fill()
+    p.targets = targets
+    -- the same text again: touch nothing, so the scroll position and the cursor stay where the reader put them
+    if vim.deep_equal(p.lines, lines) then return end
+    p.lines = lines
+    local view = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_call(win, vim.fn.winsaveview) or nil
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
-    p.targets = targets
+    if view then pcall(vim.api.nvim_win_call, win, function() vim.fn.winrestview(view) end) end
   end
   p.refresh()
   return p
@@ -933,15 +939,19 @@ close_tab = function(buf)
 end
 
 -- Leaving is one step. The sidebar and the panels are windows too, so a plain :q would close one window and leave the editor (and hm,
--- which waits for it) running; here q, :q, :wq, :x and ZZ all leave. With unsaved manifests it asks once: save, discard or stay.
+-- which waits for it) running; here q, :q, :wq, :x and ZZ all leave. With unsaved manifests it does NOT open a dialog (noice drew
+-- vim.fn.confirm as an empty "Cmdline" box, so Enter picked the default, Stay, and the editor "threw you back"): it says what is unsaved,
+-- and a second :q within five seconds leaves and discards. :wq saves and leaves.
+local warned_at = 0
 quit = function()
   local dirty = {}
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.bo[b].modified and vim.bo[b].buftype == "" then dirty[#dirty + 1] = "  " .. vim.fn.fnamemodify(vim.api.nvim_buf_get_name(b), ":t") end
   end
   if #dirty == 0 then return vim.cmd("qa") end
-  local choice = vim.fn.confirm(("%d manifest(s) changed and not saved:\n%s"):format(#dirty, table.concat(dirty, "\n")), "&Save and leave\n&Discard and leave\n&Stay", 3)
-  if choice == 1 then vim.cmd("wqa") elseif choice == 2 then vim.cmd("qa!") end
+  if vim.uv.now() - warned_at < 5000 then return vim.cmd("qa!") end
+  warned_at = vim.uv.now()
+  vim.notify(("%d manifest(s) changed and not saved:\n%s\n\n:wq  save and leave\n:q again within 5 s  leave, nothing applied"):format(#dirty, table.concat(dirty, "\n")), vim.log.levels.WARN)
 end
 vim.api.nvim_create_user_command("HmQuit", quit, {})
 vim.cmd([[
