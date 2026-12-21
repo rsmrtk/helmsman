@@ -142,7 +142,7 @@ export function editable(obj: any): any {
 // difference from none, and says so instead of saying nothing differs.
 export const comparableWith = (obj: any, chart?: any) => !!chart || !!obj?.metadata?.annotations?.["kubectl.kubernetes.io/last-applied-configuration"]
 
-export type FileInfo = { file: string; kind: string; name: string; ns?: string; text: string; marks: Mark[]; release?: string; source: string; tool?: string; handFields: string[]; readonly?: boolean; pending?: { state: string; release: string; command: string } }
+export type FileInfo = { file: string; kind: string; name: string; ns?: string; text: string; marks: Mark[]; release?: string; source: string; tool?: string; handFields: string[]; writes?: { who: string; time?: string; source: string }[]; readonly?: boolean; pending?: { state: string; release: string; command: string } }
 
 export const fileOf = (kind: string, name: string) => `${kind}/${name}.yaml`
 
@@ -161,6 +161,8 @@ export function exportObject(kind: string, obj: any, chart?: any): FileInfo {
     source: o.source,
     ...(o.tool ? { tool: o.tool } : {}),
     handFields: [...new Set(o.hand.map((h) => shortPath(h.path)))],
+    // newest first: who wrote the object last and when, shown above the file
+    writes: o.writers.filter((w) => w.source !== "system" && w.time).slice(0, 3).map((w) => ({ who: w.manager, time: w.time, source: w.source })),
   }
 }
 

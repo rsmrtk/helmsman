@@ -7,14 +7,25 @@
 import { originOf } from "./provenance"
 import { baselineFor, comparableWith } from "./ws"
 
-export type Group = "Drifted" | "Hands" | "Unverified" | "Pending" | "Helm"
+export type Group = "Drifted" | "Hands" | "Since" | "Unverified" | "Pending" | "Helm" | "History"
 export const GROUPS: { dir: Group; label: string; color: string; hl: string }[] = [
   { dir: "Drifted", label: "Drifted changes", color: "violet", hl: "HmDrifted" },
   { dir: "Hands", label: "Hands changes", color: "red", hl: "HmHands" },
-  { dir: "Unverified", label: "Cannot compare", color: "grey", hl: "HmUnverified" },
+  { dir: "Since", label: "Changed since hm last saw it", color: "red", hl: "HmHands" },
+  { dir: "Unverified", label: "Changed by hand, nothing to compare with", color: "red", hl: "HmHands" },
   { dir: "Pending", label: "Not released yet", color: "yellow", hl: "HmPending" },
   { dir: "Helm", label: "Helm changes", color: "blue", hl: "HmHelm" },
+  { dir: "History", label: "History (older versions)", color: "grey", hl: "HmUnverified" },
 ]
+
+// `20261221 11:10 GMT+3`: the day, the local time and the zone it is in
+export function stamp(time: number, seconds = false): string {
+  const d = new Date(time)
+  const p = (n: number) => String(n).padStart(2, "0")
+  const off = -d.getTimezoneOffset()
+  const zone = `GMT${off >= 0 ? "+" : "-"}${Math.floor(Math.abs(off) / 60)}${Math.abs(off) % 60 ? ":" + p(Math.abs(off) % 60) : ""}`
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}${seconds ? ":" + p(d.getSeconds()) : ""} ${zone}`
+}
 
 const within = (time: string | undefined, now: number, windowMs: number) => !!time && now - Date.parse(time) <= windowMs
 
@@ -40,14 +51,23 @@ export function groupOf(obj: any, now: number, windowMs: number, chart?: any): G
   return undefined
 }
 
-// `Hands/configmap/rds-ca@ticketrush.yaml`: the group, the kind in the singular, the name and the namespace (names repeat across namespaces).
-export const changeFile = (group: Group, obj: any) => `${group}/${String(obj.kind).toLowerCase()}/${obj.metadata.name}${obj.metadata.namespace ? "@" + obj.metadata.namespace : ""}.yaml`
+// Helm writes come in bursts (one sync touches hundreds of objects), so they sit in a folder per five-minute burst, named by its time: `Helm/20261221 10:50 GMT+3/service/a@t.yaml`.
+// Local time, because that is the clock the person reading it has.
+export function burstOf(obj: any): string {
+  const t = Math.max(0, ...originOf(obj).writers.filter((w) => w.source === "release").map((w) => Date.parse(w.time ?? "") || 0))
+  return t ? stamp(Math.floor(t / 300_000) * 300_000) : "unknown time"
+}
 
-export function changeSet(items: any[], now: number, windowMs: number, chartOf?: (obj: any) => any): { group: Group; obj: any }[] {
+// `Hands/configmap/rds-ca@ticketrush.yaml`: the group, the kind in the singular, the name and the namespace (names repeat across namespaces).
+export const changeFile = (group: Group, obj: any) =>
+  `${group}/${group === "Helm" ? burstOf(obj) + "/" : ""}${String(obj.kind).toLowerCase()}/${obj.metadata.name}${obj.metadata.namespace ? "@" + obj.metadata.namespace : ""}.yaml`
+
+// `changedSince`: hm kept an older version of the object and the newest differs from it (see history.ts); it files an object no release or hand explains.
+export function changeSet(items: any[], now: number, windowMs: number, chartOf?: (obj: any) => any, changedSince?: (obj: any) => boolean): { group: Group; obj: any }[] {
   const out: { group: Group; obj: any }[] = []
   for (const obj of items) {
     if (obj?.kind === "Secret" || !obj?.metadata?.name) continue
-    const group = groupOf(obj, now, windowMs, chartOf?.(obj))
+    const group = groupOf(obj, now, windowMs, chartOf?.(obj)) ?? (changedSince?.(obj) ? "Since" : undefined)
     if (group) out.push({ group, obj })
   }
   const order = GROUPS.map((g) => g.dir)

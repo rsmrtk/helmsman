@@ -8,6 +8,7 @@ import { dirname, join } from "node:path"
 import { baselineFor, comparableWith, editable, emitYaml, exportObject, type Baseline, type FileInfo, type Mark } from "./ws"
 import type { ChartConf, Pending } from "./charts"
 import { pluralOf } from "./graph"
+import { linesChanged, previousVersion } from "./history"
 
 // What the namespace shows in the sidebar. Secrets are never written out.
 export const EDIT_KINDS = "deployments,statefulsets,daemonsets,services,ingresses,configmaps,horizontalpodautoscalers,poddisruptionbudgets,networkpolicies,cronjobs,roles,rolebindings,serviceaccounts,persistentvolumeclaims"
@@ -31,7 +32,7 @@ type Previous = (item: any) => { chart?: any; previous?: any; revision?: { curre
 export type Entry = { info: FileInfo; baseline?: Baseline; comparable: boolean }
 
 // A file's record for the editor: who wrote which line, where its "was" comes from.
-const metaOf = (e: Entry) => ({ kind: e.info.kind, name: e.info.name, ...(e.info.release ? { release: e.info.release } : {}), source: e.info.source, ...(e.info.tool ? { tool: e.info.tool } : {}), ...(e.info.readonly ? { readonly: true, pending: e.info.pending } : {}), comparable: e.comparable, handFields: e.info.handFields, marks: e.info.marks, ...(e.baseline ? { baseline: { label: e.baseline.label, count: e.baseline.count } } : {}) })
+const metaOf = (e: Entry) => ({ kind: e.info.kind, name: e.info.name, ...(e.info.release ? { release: e.info.release } : {}), source: e.info.source, ...(e.info.tool ? { tool: e.info.tool } : {}), ...(e.info.readonly ? { readonly: true, pending: e.info.pending } : {}), comparable: e.comparable, handFields: e.info.handFields, writes: e.info.writes, marks: e.info.marks, ...(e.baseline ? { baseline: { label: e.baseline.label, count: e.baseline.count } } : {}) })
 
 // The files of a session for these objects, not yet written. `place` decides where an object's file goes (the default is a folder per kind);
 // the baseline is what it was meant to be, for the editor's red lines: only when the data says something (a chart, a last apply, a previous revision).
@@ -43,7 +44,11 @@ function buildEntries(items: any[], place?: (item: any) => string, chartOf?: (it
     const info = place ? { ...exported, file: place(item) } : exported
     const rev = previousOf?.(item)
     const chart = rev?.chart ?? chartOf?.(item)
-    out.push({ info, baseline: baselineFor(item, chart, rev?.previous, rev?.revision), comparable: comparableWith(item, chart) })
+    let baseline = baselineFor(item, chart, rev?.previous, rev?.revision)
+    // nothing says what it should be (no chart, no last apply): what hm saw before the newest change is the "was"
+    const before = previousVersion.get(item)
+    if (!baseline && before) baseline = { label: `what hm saw at ${new Date(before.time).toTimeString().slice(0, 5)} on ${new Date(before.time).toDateString().slice(4, 10)}, before the change`, text: before.text, count: before.count }
+    out.push({ info, baseline, comparable: comparableWith(item, chart) || !!before })
   }
   return out
 }
@@ -63,6 +68,18 @@ export function pendingEntries(list: Pending[], conf: ChartConf, revision?: stri
     const baseline: Baseline | undefined = p.state === "changed" ? { label: `what is deployed now (release ${conf.release}${revision ? ", revision " + revision : ""})`, text: text(p.deployed), count: p.fields } : undefined
     return { info, ...(baseline ? { baseline } : {}), comparable: true }
   })
+}
+
+// The older versions of the changed objects as read-only files (the newest version is the object itself, so it is not repeated).
+export function historyEntries(objs: { obj: any; versions: { time: number; text: string }[] }[], file: (obj: any, time: number) => string): Entry[] {
+  const out: Entry[] = []
+  for (const { obj, versions } of objs) {
+    for (const v of versions.slice(1)) {
+      const info: FileInfo = { file: file(obj, v.time), kind: pluralOf(obj.kind), name: obj.metadata.name, ...(obj.metadata.namespace ? { ns: obj.metadata.namespace } : {}), text: v.text, marks: [], source: "history", handFields: [], readonly: true, writes: [{ who: "hm", time: new Date(v.time).toISOString(), source: "history" }] }
+      out.push({ info, comparable: true })
+    }
+  }
+  return out
 }
 
 export type Session = { dir: string; context: string; infos: FileInfo[]; meta: Meta }
@@ -138,7 +155,7 @@ export function syncSession(session: Session, items: any[], history: Revision[],
         cur.text = e.info.text
         result.updated.push(file)
       } else if (edited && changed) result.stale.push(file)
-      Object.assign(cur, { marks: e.info.marks, release: e.info.release, source: e.info.source, handFields: e.info.handFields })
+      Object.assign(cur, { marks: e.info.marks, release: e.info.release, source: e.info.source, handFields: e.info.handFields, writes: e.info.writes })
     }
     const basePath = join(baseDir(dir), file)
     if (e.baseline) writeFile(basePath, e.baseline.text)

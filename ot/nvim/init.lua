@@ -514,7 +514,12 @@ local function summary(buf, info, list, old, new)
       out[#out + 1] = { { "  The chart no longer has this object: the next release deletes it.", "HmSumWas" } }
     end
   end
-  if info.baseline and list and #list > 0 then
+  if info.source == "history" then
+    out[1] = { { "  AN OLDER VERSION, kept by hm", "HmSumTitle" } }
+    out[#out + 1] = { { "  This is what the object looked like at " .. when((info.writes or {})[1] and info.writes[1].time) .. ". The file above it in the tree is the state now.", "HmSumText" } }
+    out[#out + 1] = { { "  Read only: it is a record, nothing here is applied.", "Comment" } }
+    info = vim.tbl_extend("force", info, { writes = {} })
+  elseif info.baseline and list and #list > 0 then
     for i, h in ipairs(list) do
       if i > 8 then
         out[#out + 1] = { { ("  … and %d more"):format(#list - 8), "HmSumText" } }
@@ -555,6 +560,10 @@ local function summary(buf, info, list, old, new)
     out[#out + 1] = { { "  Applied with kubectl and no release owns it. Nothing says anything different.", "HmSumText" } }
   else
     out[#out + 1] = { { "  No difference from what the chart, the last apply or the previous revision say.", "HmSumText" } }
+  end
+  for i, w in ipairs(info.writes or {}) do
+    if i == 1 then out[#out + 1] = { { "  Written:", "Comment" } } end
+    out[#out + 1] = { { ("    %s   %s   by %s"):format(when(w.time), w.source == "hand" and "a hand" or "a release", w.who), w.source == "hand" and "HmHandText" or "HmSumText" } }
   end
   out[#out + 1] = { { "", "Normal" } }
   -- under the first line: Neovim does not draw virtual lines above the very first line of a window

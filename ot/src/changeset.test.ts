@@ -37,7 +37,7 @@ test("a release's recent write is helm, and what the release wrote long ago is n
 
 test("each object lands once, in the groups' order, as a file named by group, kind, name and namespace", () => {
   const set = changeSet([obj("Deployment", "psp", "t", [helmWrite], true), liveSvc({ app: "a" }), obj("Secret", "s", "t", [helmWrite], true)], NOW, DAY, (o) => (o.kind === "Service" ? chartSvc : undefined))
-  expect(set.map((s) => changeFile(s.group, s.obj))).toEqual(["Drifted/service/a@t.yaml", "Helm/deployment/psp@t.yaml"])
+  expect(set.map((s) => changeFile(s.group, s.obj))).toEqual(["Drifted/service/a@t.yaml", expect.stringMatching(/^Helm\/\d{8} \d\d:\d\d GMT[+-]\d+(:\d\d)?\/deployment\/psp@t\.yaml$/)])
 })
 
 test("the session is written in that layout, with the groups the editor's tree shows", () => {
@@ -54,4 +54,22 @@ test("an object something syncs that nothing here can compare with, written by a
   const flux = { kind: "ConfigMap", metadata: { name: "f", namespace: "t", managedFields: [mf("kustomize-controller", "2026-12-10T05:00:00Z", { "f:data": { "f:k": {} } }), mf("kubectl-edit", "2026-12-10T05:30:00Z", { "f:data": { "f:k": {} } })] }, data: { k: "v" } }
   expect(groupOf(flux, NOW, DAY)).toBe("Unverified")
   expect(changeFile("Unverified", flux)).toBe("Unverified/configmap/f@t.yaml")
+})
+
+test("an object nothing explains, but that hm saw change, is filed as Since, with the older version as its was and as a History file", async () => {
+  const { previousVersion, historyFile } = await import("./history")
+  const { historyEntries } = await import("./editws")
+  const argoSvc = { kind: "Service", metadata: { name: "ing", namespace: "i", resourceVersion: "9", managedFields: [] }, spec: { loadBalancerSourceRanges: ["2.2.2.2/32"] } }
+  const before = "kind: Service\nspec:\n  loadBalancerSourceRanges:\n    - 1.1.1.1/32\n"
+  expect(groupOf(argoSvc, NOW, DAY)).toBeUndefined()
+  previousVersion.set(argoSvc, { time: NOW - 1000, text: before, count: 2 })
+  const set = changeSet([argoSvc], NOW, DAY, undefined, (o) => previousVersion.has(o))
+  expect(set.map((s) => s.group)).toEqual(["Since"])
+  const dir = join(mkdtempSync(join(tmpdir(), "hm-since-")), "s")
+  const past = historyEntries([{ obj: argoSvc, versions: [{ time: NOW, text: "now" }, { time: NOW - 1000, text: before }] }], historyFile)
+  const { meta, infos } = writeSession(dir, "ctx", "all", [argoSvc], [], (o) => changeFile("Since", o), undefined, undefined, undefined, past)
+  expect(existsSync(join(dir + ".base", "Since/service/ing@i.yaml"))).toBe(true)
+  expect(meta.files["Since/service/ing@i.yaml"].baseline?.label).toContain("what hm saw")
+  expect(infos.filter((i) => i.file.startsWith("History/")).length).toBe(1)
+  expect(infos.find((i) => i.source === "history")?.readonly).toBe(true)
 })

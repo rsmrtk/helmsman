@@ -42,7 +42,8 @@ import { ALL, containersTable, mergeByTime, tagOf, type Tagged } from "./contain
 import { findLevel, formatLogLine, levelOf, levelStrip } from "./logfmt"
 import { manifestObject, originOf, originReport, withoutClusterRbac, type Release } from "./provenance"
 import { changeFile, changeSet, GROUPS } from "./changeset"
-import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, EDIT_KINDS_CLUSTER, markSyncError, metaPath, pendingEntries, sessionDir, type Entry, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
+import { changedIn, historyFile, historyRoot, linesChanged, forget, isLeaderLease, previousVersion, record as recordSeen, versionsOf } from "./history"
+import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, EDIT_KINDS_CLUSTER, historyEntries, markSyncError, metaPath, pendingEntries, sessionDir, type Entry, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
 import { chartFingerprint, loadChartConfig, manifestObjects, pendingBetween, type Pending } from "./charts"
 import { auditQuery, feedQuery, auditReport, eksOf, parseAuditRows } from "./audit"
 import { cachedManifest, parseReleaseRows, parseReleaseTable, parseSecretNames, revisionsOf, type ReleaseRow } from "./helmcache"
@@ -1624,10 +1625,29 @@ export function App(props: { start?: string } = {}) {
         const all = seen ?? ((JSON.parse(await kubectl(["get", `${EDIT_KINDS},${EDIT_KINDS_CLUSTER}`, "-A", "-o", "json", "--show-managed-fields"], ctx)).items ?? []) as any[])
         // the releases first: what is "drifted" is decided by comparing values with the chart, not by who wrote a field
         const release = await loadReleaseData(all.filter((o) => o.metadata?.annotations?.["meta.helm.sh/release-name"]), undefined, ctx)
-        const set = changeSet(all, Date.now(), 24 * 3600_000, release.chartOf)
+        // what hm saw of each object before: the older version of a changed one is its "was" and its History
+        const now = Date.now()
+        const root = historyRoot(ctx ?? "current")
+        const changedOnes: { obj: any; versions: { time: number; text: string }[] }[] = []
+        for (const o of all) {
+          if (o.kind === "Secret" || !o.metadata?.name) continue
+          if (isLeaderLease(o)) {
+            forget(root, o)
+            continue
+          }
+          const times = recordSeen(root, o, now)
+          if (!changedIn(times, now, 24 * 3600_000)) continue
+          const versions = versionsOf(root, o, times)
+          if (versions.length < 2) continue
+          previousVersion.set(o, { ...versions[1], count: linesChanged(versions[1].text, versions[0].text) })
+          changedOnes.push({ obj: o, versions })
+        }
+        const set = changeSet(all, now, 24 * 3600_000, release.chartOf, (o) => previousVersion.has(o))
         const group = new Map(set.map((c) => [c.obj, c.group]))
-        const extra = await pendingFor(ctx)
-        const groups = GROUPS.map((g) => ({ dir: g.dir, label: g.label, hl: g.hl, count: set.filter((c) => c.group === g.dir).length + (g.dir === "Pending" ? extra.length : 0) })).filter((g) => g.count > 0)
+        const inSet = new Set(set.map((c) => c.obj))
+        const past = historyEntries(changedOnes.filter((c) => inSet.has(c.obj)), historyFile)
+        const extra = [...(await pendingFor(ctx)), ...past]
+        const groups = GROUPS.map((g) => ({ dir: g.dir, label: g.label, hl: g.hl, count: set.filter((c) => c.group === g.dir).length + (g.dir === "Pending" ? extra.filter((e) => e.info.source === "pending").length : 0) + (g.dir === "History" ? past.length : 0) })).filter((g) => g.count > 0)
         return {
           items: set.map((c) => c.obj),
           extra,
