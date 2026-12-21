@@ -257,7 +257,7 @@ export function baselineFor(obj: any, chart?: any, previous?: any, revision?: { 
     lastApplied = raw ? JSON.parse(raw) : undefined
   } catch {}
   if (o.source === "release+hand" && chart && handPaths.length) {
-    label = `the chart of ${o.release ? "release " + o.release : "its release"}${revision?.current ? ", revision " + revision.current : ""}`
+    label = o.tool === "argo" ? "what Argo CD wants (its source in git, rendered now)" : `the chart of ${o.release ? "release " + o.release : "its release"}${revision?.current ? ", revision " + revision.current : ""}`
     wanted = handPaths.map((path) => ({ path, value: getPath(chart, path) }))
   } else if (handPaths.length && lastApplied) {
     // Argo CD applies with kubectl and leaves the same annotation: what it last applied is what it wants
