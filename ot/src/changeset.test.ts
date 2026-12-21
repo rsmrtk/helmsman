@@ -18,7 +18,7 @@ const liveSvc = (selector: object) => ({ ...obj("Service", "a", "t", [helmWrite,
 test("drifted means the value differs from the release's chart; the same value written by a hand is not a change", () => {
   expect(groupOf(liveSvc({ app: "a" }), NOW, DAY, chartSvc)).toBe("Drifted")
   expect(groupOf(liveSvc({ app: "other" }), NOW, DAY, chartSvc)).toBe("Helm") // equal to the chart: only the release's own recent write remains
-  expect(groupOf(liveSvc({ app: "a" }), NOW, DAY)).toBe("Unverified") // no chart and no last apply to compare with: not claimed as drift, and not called clean either
+  expect(groupOf(liveSvc({ app: "a" }), NOW, DAY)).toBe("Check") // no chart and no last apply to compare with: not claimed as drift, not called clean, and a selector is worth a look
 })
 
 test("an object kubectl created and nobody touched is not a change at all; one changed after creation is hands", () => {
@@ -72,4 +72,33 @@ test("an object nothing explains, but that hm saw change, is filed as Since, wit
   expect(meta.files["Since/service/ing@i.yaml"].baseline?.label).toContain("what hm saw")
   expect(infos.filter((i) => i.file.startsWith("History/")).length).toBe(1)
   expect(infos.find((i) => i.source === "history")?.readonly).toBe(true)
+})
+
+test("a file says which fields each writer wrote, newest first", async () => {
+  const { exportObject } = await import("./ws")
+  const info = exportObject("services", liveSvc({ app: "a" }))
+  expect(info.writes?.[0].who).toBe("kubectl-patch")
+  expect(info.writes?.[0].fields).toContain("selector")
+  expect(info.writes?.[1].who).toBe("helm")
+  expect(info.writes?.[1].fields).toContain("ports")
+})
+
+test("the number beside Helm changes counts only the newest burst", async () => {
+  const { lastBurstCount } = await import("./changeset")
+  const at = (time: string) => ({ kind: "Deployment", metadata: { name: time, namespace: "t", managedFields: [mf("helm", time, { "f:spec": { "f:replicas": {} } })], annotations: { "meta.helm.sh/release-name": "r" } } })
+  const set = [at("2026-12-10T05:00:00Z"), at("2026-12-10T05:01:00Z"), at("2026-12-10T05:20:00Z")].map((obj) => ({ group: "Helm" as const, obj }))
+  expect(lastBurstCount(set)).toBe(1)
+  expect(lastBurstCount(set.slice(0, 2))).toBe(2)
+})
+
+test("a hand change nothing can compare with is grey when harmless and red when it matters", () => {
+  const argo = mf("argocd-controller", "2026-12-10T05:00:00Z", { "f:spec": { "f:replicas": {} } })
+  const rel = { annotations: { "meta.helm.sh/release-name": "r" } }
+  const restart = { kind: "Deployment", metadata: { name: "d", namespace: "t", ...rel, managedFields: [argo, mf("kubectl-rollout", "2026-12-10T05:10:00Z", { "f:spec": { "f:template": { "f:metadata": { "f:annotations": { "f:kubectl.kubernetes.io/restartedAt": {} } } } } })] } }
+  expect(groupOf(restart, NOW, DAY)).toBe("Unverified")
+  const ranges = (v: string[]) => ({ kind: "Service", metadata: { name: "s", namespace: "t", ...rel, managedFields: [argo, mf("kubectl-patch", "2026-12-10T05:10:00Z", { "f:spec": { "f:loadBalancerSourceRanges": {} } })] }, spec: { loadBalancerSourceRanges: v } })
+  expect(groupOf(ranges(["45.89.89.255/32"]), NOW, DAY)).toBe("Unverified")
+  expect(groupOf(ranges(["0.0.0.0/0"]), NOW, DAY)).toBe("Check")
+  const image = { kind: "Deployment", metadata: { name: "d", namespace: "t", ...rel, managedFields: [argo, mf("kubectl-set", "2026-12-10T05:10:00Z", { "f:spec": { "f:template": { "f:spec": { "f:containers": { "k:{\"name\":\"a\"}": { "f:image": {} } } } } } })] } }
+  expect(groupOf(image, NOW, DAY)).toBe("Check")
 })

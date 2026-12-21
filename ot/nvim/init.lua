@@ -468,7 +468,8 @@ local function when(t)
   if not y then return "" end
   local now = os.time()
   local offset = os.time(os.date("*t", now)) - os.time(os.date("!*t", now))
-  return os.date("%d %b %H:%M", os.time({ year = y, month = mo, day = d, hour = h, min = mi, isdst = false }) + offset)
+  local zone = ("GMT%s%d%s"):format(offset >= 0 and "+" or "-", math.floor(math.abs(offset) / 3600), math.abs(offset) % 3600 ~= 0 and (":%02d"):format(math.floor(math.abs(offset) % 3600 / 60)) or "")
+  return os.date("%Y%m%d %H:%M", os.time({ year = y, month = mo, day = d, hour = h, min = mi, isdst = false }) + offset) .. " " .. zone
 end
 
 -- `containers[psp].resources.limits.memory` for a line: the keys above it with less indentation; a list element is named by its `name:`
@@ -548,6 +549,7 @@ local function summary(buf, info, list, old, new)
     local how = ({ flux = "flux diff kustomization <name>", terraform = "terraform plan", argo = "argocd app diff <app>" })[info.tool or ""] or "the tool's own diff"
     out[#out + 1] = { { ("  A hand wrote %s, and nothing here says what %s wants (it syncs without leaving a copy)."):format(table.concat(info.handFields or {}, ", "), info.tool or "the tool"), "HmSumText" } }
     out[#out + 1] = { { "  So hm cannot tell whether it differs. Compare with: " .. how, "Comment" } }
+    out[#out + 1] = { { "  The cluster never keeps the value a field had before, only who wrote it and when. hm keeps a version of each object from the first time it sees it, so the next change shows was and now here.", "Comment" } }
   elseif info.source == "release+hand" then
     out[#out + 1] = { { ("  A hand wrote %s, but the value is the same as the release's: nothing differs from it."):format(table.concat(info.handFields or {}, ", ")), "HmSumText" } }
     out[#out + 1] = { { "  Nothing to fix.", "Comment" } }
@@ -562,8 +564,15 @@ local function summary(buf, info, list, old, new)
     out[#out + 1] = { { "  No difference from what the chart, the last apply or the previous revision say.", "HmSumText" } }
   end
   for i, w in ipairs(info.writes or {}) do
-    if i == 1 then out[#out + 1] = { { "  Written:", "Comment" } } end
-    out[#out + 1] = { { ("    %s   %s   by %s"):format(when(w.time), w.source == "hand" and "a hand" or "a release", w.who), w.source == "hand" and "HmHandText" or "HmSumText" } }
+    if i == 1 then out[#out + 1] = { { "  Written (newest first), and the fields each one wrote:", "Comment" } } end
+    local hl = w.source == "hand" and "HmHandText" or "HmSumText"
+    out[#out + 1] = { { ("    %s   %s   by %s"):format(when(w.time), w.source == "hand" and "a hand" or "a release", w.who), hl } }
+    local f = w.fields or {}
+    if #f > 0 then
+      local shown = {}
+      for j = 1, math.min(#f, 6) do shown[#shown + 1] = f[j] end
+      out[#out + 1] = { { "        " .. table.concat(shown, ", ") .. (#f > 6 and ("  (+" .. (#f - 6) .. " more)") or ""), "Comment" } }
+    end
   end
   out[#out + 1] = { { "", "Normal" } }
   -- under the first line: Neovim does not draw virtual lines above the very first line of a window

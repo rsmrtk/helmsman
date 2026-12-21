@@ -41,7 +41,7 @@ import { captureBars, click, drag, release } from "./mouse"
 import { ALL, containersTable, mergeByTime, tagOf, type Tagged } from "./containers"
 import { findLevel, formatLogLine, levelOf, levelStrip } from "./logfmt"
 import { manifestObject, originOf, originReport, withoutClusterRbac, type Release } from "./provenance"
-import { changeFile, changeSet, GROUPS } from "./changeset"
+import { changeFile, changeSet, GROUPS, lastBurstCount } from "./changeset"
 import { changedIn, historyFile, historyRoot, linesChanged, forget, isLeaderLease, previousVersion, record as recordSeen, versionsOf } from "./history"
 import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, EDIT_KINDS_CLUSTER, historyEntries, markSyncError, metaPath, pendingEntries, sessionDir, type Entry, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
 import { argoChartOf } from "./argosrc"
@@ -1650,7 +1650,7 @@ export function App(props: { start?: string } = {}) {
         const inSet = new Set(set.map((c) => c.obj))
         const past = historyEntries(changedOnes.filter((c) => inSet.has(c.obj)), historyFile)
         const extra = [...(await pendingFor(ctx)), ...past]
-        const groups = GROUPS.map((g) => ({ dir: g.dir, label: g.label, hl: g.hl, count: set.filter((c) => c.group === g.dir).length + (g.dir === "Pending" ? extra.filter((e) => e.info.source === "pending").length : 0) + (g.dir === "History" ? past.length : 0) })).filter((g) => g.count > 0)
+        const groups = GROUPS.map((g) => ({ dir: g.dir, label: g.label, hl: g.hl, count: (g.dir === "Helm" ? lastBurstCount(set) : set.filter((c) => c.group === g.dir).length) + (g.dir === "Pending" ? extra.filter((e) => e.info.source === "pending").length : 0) + (g.dir === "History" ? past.length : 0) })).filter((g) => g.count > 0)
         return {
           items: set.map((c) => c.obj),
           extra,

@@ -141,6 +141,26 @@ export function risksOf(kind: string, obj: any): string[] {
   return out
 }
 
+// How much a hand-written field matters when nothing can say what it was: "risky" reaches who may do what, what runs, or how many, so it is looked at;
+// everything else (annotations, labels, a restart stamp) is "harmless". A source range is risky only when it opens the address space to everybody.
+const RISKY_FIELD = /(^|\.)(securityContext|privileged|hostNetwork|hostPID|hostIPC|hostPath|serviceAccountName|image|command|args|env|envFrom|volumes|replicas|strategy|selector|rules|subjects|roleRef|externalTrafficPolicy|ports|type)(\.|\[|$)/
+const RBAC = /^(Cluster)?Role(Binding)?$/
+export function handSeverity(obj: any): "risky" | "harmless" {
+  const o = originOf(obj)
+  const changed = o.hand.filter((h) => !h.created)
+  if (changed.length && RBAC.test(String(obj?.kind))) return "risky"
+  for (const h of changed) {
+    if (/loadBalancerSourceRanges/.test(h.path)) {
+      const v = JSON.stringify(getPath(obj, h.path) ?? [])
+      if (/0\.0\.0\.0\/0|::\/0/.test(v)) return "risky"
+      continue
+    }
+    if (/^metadata\./.test(h.path)) continue
+    if (RISKY_FIELD.test(h.path)) return "risky"
+  }
+  return "harmless"
+}
+
 // ---- a value at a path, for the chart next to the live one ------------------------------------------------------------------
 
 export function getPath(obj: any, path: string): unknown {
