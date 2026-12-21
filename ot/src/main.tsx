@@ -16,6 +16,7 @@ if (arg === "help" || arg === "--help" || arg === "-h") {
 usage: helmsman            open the browser on your current kubeconfig
        helmsman --context <name> -n <namespace> -c <resource>   open that place directly
        helmsman init       import your clusters (local, EKS, GKE, AKS) into the kubeconfig
+       helmsman init rm    remove every cluster from the kubeconfig and clear hm's cache
        helmsman doctor     check what helmsman needs
        helmsman incident   the incident record: list, show, new, note, todo, resolve, export, stats
        helmsman version    print the version
@@ -66,6 +67,7 @@ if (process.stdout.isTTY) {
 }
 ;(await import("./prof")).startLoopMonitor()
 
+;(await import("./nosideways")).disableSidewaysScroll()
 const { render } = await import("@opentui/solid")
 const { App } = await import("./app")
 
