@@ -6,7 +6,9 @@ import path from "node:path"
 import type { Items } from "./graph"
 
 const MAX_AGE = 24 * 3600_000
-const dir = () => path.join(process.env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "hm", "index")
+/** Everything hm caches lives under this folder. */
+export const cacheRoot = () => path.join(process.env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "hm")
+const dir = () => path.join(cacheRoot(), "index")
 const fileOf = (key: string) => path.join(dir(), (key || "current").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) + ".json")
 
 export function saveIndex(key: string, at: number, items: Items): void {

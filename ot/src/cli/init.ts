@@ -3,6 +3,7 @@ import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { animatedStage } from "./anim"
 import { MARK } from "../fleet"
+import { runRm } from "./rm"
 import {
   PROVIDER_TITLE, c, cliOf, contextExists, currentContext, defaultKubeconfigPath, explain, identityOf, onPath, restoreContext, runCLI, truncate, whoami,
   type Provider,
@@ -15,6 +16,7 @@ export const INIT_TARGETS = ["all", "local", "aws", "gcp", "azure"]
 const EVERY = ["local", "aws", "gcp", "azure"]
 
 export const INIT_HELP = `usage: helmsman init [all | local | aws | gcp | azure]... [--region <r>] [--dry-run]
+       helmsman init rm [--yes] [--dry-run]     remove every cluster from the kubeconfig and clear hm's cache (a clean slate)
 
 Makes your clusters visible to helmsman, kubectl and other tools from any terminal, with no "export KUBECONFIG": it writes
 them into your kubeconfig. Your current context is left as it was, and helmsman stores no credentials.
@@ -485,6 +487,7 @@ export async function initScreen(targets: string[], dryRun: boolean, regions: st
 
 export async function runInit(argv: string[]): Promise<number> {
   if (argv[0] === "demo") return runDemo(argv.slice(1))
+  if (argv[0] === "rm") return runRm(argv.slice(1))
   let o: InitOptions
   try {
     o = parseInitArgs(argv)
