@@ -1,7 +1,8 @@
 // Fixing a service that selects nothing: which selector would put pods behind it again. Pure functions of the JSON
 // kubectl gives, so the choice can be tested; app.tsx asks, confirms through the guard, and patches.
 
-export type Candidate = { selector: Record<string, string>; from: string; pods: number; ready: number }
+// related: the workload is named like the service. An unrelated one is only a choice to offer, never a "likely" fix.
+export type Candidate = { selector: Record<string, string>; from: string; pods: number; ready: number; related: boolean }
 
 const matches = (sel: Record<string, string>, labels: Record<string, string> = {}) => Object.keys(sel).length > 0 && Object.entries(sel).every(([k, v]) => labels[k] === v)
 const podReady = (p: any) => !p.metadata?.deletionTimestamp && (p.status?.conditions ?? []).some((c: any) => c.type === "Ready" && c.status === "True")
@@ -23,7 +24,7 @@ export function selectorCandidates(svc: any, pods: any[], workloads: any[]): Can
     if (!mine.length) continue
     const wn: string = w.metadata.name
     const rank = wn === name ? 0 : wn.startsWith(name) || name.startsWith(wn) ? 1 : 2
-    out.push({ selector: labels, from: `${(w.kind ?? "workload").toLowerCase()} ${wn}`, pods: mine.length, ready: mine.filter(podReady).length, rank })
+    out.push({ selector: labels, from: `${(w.kind ?? "workload").toLowerCase()} ${wn}`, pods: mine.length, ready: mine.filter(podReady).length, related: rank < 2, rank })
   }
   return out.sort((a, b) => a.rank - b.rank || b.ready - a.ready).map(({ rank: _rank, ...c }) => c).slice(0, 5)
 }

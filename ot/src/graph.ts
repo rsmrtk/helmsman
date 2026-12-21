@@ -21,6 +21,7 @@ const PLURAL: Record<string, string> = {
 }
 
 import { driftProblem, risksOf, type Origin } from "./provenance"
+import { resourceContainers } from "./podres"
 
 export const pluralOf = (kind: string) => PLURAL[kind] ?? kind.toLowerCase() + "s"
 
@@ -282,6 +283,23 @@ export function originOfRef(it: Items, kind: string, ns: string | undefined, nam
   return map.get(`${kind}/${ns ?? ""}/${name}`)
 }
 
+// KEDA at zero replicas reports ScalingDisabled, and for a moment FailedGetExternalMetric (it has no metric to give while nothing runs).
+// Both with the target at zero are the idle state; a scaler that really cannot read its source shows in the ScaledObject, which hm does not list.
+const isIdleHpa = (h: any) =>
+  (h.status?.currentReplicas ?? 0) === 0 &&
+  (h.status?.conditions ?? []).some((c: any) => c.type === "ScalingActive" && c.status === "False" && (c.reason === "ScalingDisabled" || c.reason === "FailedGetExternalMetric"))
+
+// An autoscaler (KEDA, HPA with minReplicas 0) that has taken its target to zero: HPA says ScalingDisabled, and that is its normal idle state.
+// The target is often a CRD hm does not list (an Argo Rollout), so it is found by the autoscaler's reference, and the canary and stable
+// services of the same name (worker-canary) count as the same workload.
+const idleAutoscaler = (it: Items, ns: string | undefined, name: string) =>
+  get(it, "horizontalpodautoscalers").find((h) => {
+    if (h.metadata?.namespace !== ns) return false
+    const t = h.spec?.scaleTargetRef?.name as string | undefined
+    if (!t || !(name === t || name.startsWith(`${t}-`))) return false
+    return isIdleHpa(h)
+  })
+
 export function problems(it: Items, kind: string, o: any, now = new Date()): Problem[] {
   const out: Problem[] = []
   const add = (rank: Problem["rank"], text: string, next?: string) => out.push({ rank, text, next })
@@ -295,7 +313,11 @@ export function problems(it: Items, kind: string, o: any, now = new Date()): Pro
       if (!b.pods.length) {
         // an add-on shipped for hardware this cluster does not have: a daemon set that matches the selector and schedules nothing
         const quiet = get(it, "daemonsets").some((d) => d.metadata.namespace === ns && matches(o.spec.selector, templateLabels(d)) && (d.status?.desiredNumberScheduled ?? 0) === 0)
-        if (quiet) add(3, "add-on for hardware this cluster does not have: its daemon set schedules no pod")
+        // kube-prometheus-stack ships a service for each control-plane component. On EKS, GKE and AKS those run outside the cluster: no pod to select
+        const scrape = ns === "kube-system" && /-kube-(controller-manager|etcd|scheduler|proxy)$/.test(name) && /kube-prometheus-stack/.test(`${o.metadata?.labels?.["app.kubernetes.io/part-of"] ?? ""} ${o.metadata?.labels?.app ?? ""} ${o.metadata?.labels?.release ?? ""} ${name}`)
+        if (scrape) add(3, "monitoring target of a control-plane component that this cluster does not run as pods (managed control plane)")
+        else if (quiet) add(3, "add-on for hardware this cluster does not have: its daemon set schedules no pod")
+        else if (idleAutoscaler(it, ns, name)) add(3, "no pod behind it: its workload is scaled to zero by an autoscaler (KEDA starts it on demand)")
         else add(1, dns ? "cluster DNS has no pod behind it: every call between services fails" : "selects no pod", "compare the service's selector with the labels of the pods; f fixes it")
       } else if (!b.ready) add(1, `${b.pods.length} pod(s), none ready`, "look at the readiness probe of its pods")
       else {
@@ -333,7 +355,8 @@ export function problems(it: Items, kind: string, o: any, now = new Date()): Pro
     case "statefulsets": {
       const want = o.spec?.replicas ?? 1
       const ready = o.status?.readyReplicas ?? 0
-      if (want === 0) add(1, "scaled to 0", "nothing runs: s scales it back up; check who scaled it and whether an autoscaler or Helm expects replicas")
+      if (want === 0 && idleAutoscaler(it, ns, name)) add(3, "scaled to 0 by an autoscaler: idle, it starts on demand")
+      else if (want === 0) add(1, "scaled to 0", "nothing runs: s scales it back up; check who scaled it and whether an autoscaler or Helm expects replicas")
       else if (ready === 0) add(1, `0/${want} ready`, "open its pods: the reason is in their status and events")
       else if (ready < want) add(2, `${ready}/${want} ready`)
       const conds: any[] = o.status?.conditions ?? []
@@ -391,7 +414,8 @@ export function problems(it: Items, kind: string, o: any, now = new Date()): Pro
       break
     case "horizontalpodautoscalers": {
       const bad = (o.status?.conditions ?? []).find((c: any) => c.type === "ScalingActive" && c.status === "False")
-      if (bad) add(2, `not scaling: ${bad.reason ?? ""}`.trim(), "often metrics-server or missing resource requests on the pods")
+      if (bad && isIdleHpa(o)) add(3, "idle: its target is at zero replicas and starts on demand (if it never wakes, read the ScaledObject conditions)")
+      else if (bad) add(2, `not scaling: ${bad.reason ?? ""}`.trim(), "often metrics-server or missing resource requests on the pods")
       else if (o.spec?.maxReplicas && (o.status?.currentReplicas ?? 0) >= o.spec.maxReplicas && (o.status?.desiredReplicas ?? 0) >= o.spec.maxReplicas) add(2, "at its maximum", "more load cannot be absorbed")
       break
     }
@@ -415,7 +439,7 @@ export function problems(it: Items, kind: string, o: any, now = new Date()): Pro
       if (o.spec?.unschedulable) add(3, "cordoned", "no new pods are scheduled here")
       const alloc = o.status?.allocatable ?? {}
       const here = get(it, "pods").filter((p) => p.spec?.nodeName === name && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed")
-      const sum = (res: "requests" | "limits", key: string) => here.reduce((t, p) => t + (p.spec?.containers ?? []).reduce((u: number, c: any) => u + quantity(c.resources?.[res]?.[key] ?? 0), 0), 0)
+      const sum = (res: "requests" | "limits", key: string) => here.reduce((t, p) => t + resourceContainers(p).reduce((u: number, c: any) => u + quantity(c.resources?.[res]?.[key] ?? 0), 0), 0)
       for (const key of ["cpu", "memory"]) {
         const total = quantity(alloc[key] ?? 0)
         if (!total) continue
@@ -474,7 +498,7 @@ export function nodeSummary(it: Items, node: any): string[] {
   out.push(`${MARK.muted}taints: ${taints.length ? taints.map((t) => `${t.key}=${t.value ?? ""}:${t.effect}`).join(", ") : "none"}`)
   const alloc = node.status?.allocatable ?? {}
   const pods = get(it, "pods").filter((p) => p.spec?.nodeName === node.metadata.name && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed")
-  const sum = (res: "requests" | "limits", key: string) => pods.reduce((s, p) => s + (p.spec?.containers ?? []).reduce((t: number, c: any) => t + quantity(c.resources?.[res]?.[key] ?? 0), 0), 0)
+  const sum = (res: "requests" | "limits", key: string) => pods.reduce((s, p) => s + resourceContainers(p).reduce((t: number, c: any) => t + quantity(c.resources?.[res]?.[key] ?? 0), 0), 0)
   out.push("", `${MARK.head}PROMISED TO PODS (of what the node can give)`)
   for (const [key, label, fmt] of [["cpu", "cpu   ", (n: number) => `${Math.round(n * 1000)}m`], ["memory", "memory", (n: number) => `${Math.round(n / 1024 ** 2)}Mi`]] as const) {
     const total = quantity(alloc[key] ?? 0)

@@ -3,6 +3,8 @@
 // come from the API objects plus metrics-server, the way helmsman computes them.
 // A missing metrics-server leaves the usage cells as "-" instead of failing the page.
 
+import { resourceContainers } from "./podres"
+
 export type RawKubectl = (args: string[], context?: string) => Promise<string>
 export type KubeRow = { key: string; cells: string[] }
 export type KubeTable = { columns: string[]; rows: KubeRow[] }
@@ -106,8 +108,9 @@ export function podsTable(pods: any, metrics: any, context = "", now = Date.now(
     const ready = statuses.filter((c: any) => c.ready).length
     const restarts = statuses.reduce((a: number, c: any) => a + (c.restartCount ?? 0), 0)
     const u = usage.get(`${ns}/${name}`)
-    const reqCpu = sum(containers, "requests", "cpu"), limCpu = sum(containers, "limits", "cpu")
-    const reqMem = sum(containers, "requests", "memory"), limMem = sum(containers, "limits", "memory")
+    const counted = resourceContainers(pod)
+    const reqCpu = sum(counted, "requests", "cpu"), limCpu = sum(counted, "limits", "cpu")
+    const reqMem = sum(counted, "requests", "memory"), limMem = sum(counted, "limits", "memory")
     const hasPorts = containers.some((c: any) => (c.ports ?? []).length > 0)
     return {
       key: name,

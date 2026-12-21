@@ -34,6 +34,17 @@ describe("the pods table", () => {
     expect(row.cells.slice(13)).toEqual(["10.0.0.5", "n1", "60m"])
   })
 
+  test("a native sidecar (istio-proxy) counts in the requests, because its usage is in the metrics", () => {
+    const base = pod()
+    const meshed = pod({ spec: { ...base.spec, initContainers: [
+      { name: "istio-init", resources: { requests: { memory: "1Gi" } } }, // a plain init container ends before the app starts: not counted
+      { name: "istio-proxy", restartPolicy: "Always", resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { cpu: "200m", memory: "256Mi" } } },
+    ] } })
+    // 128Mi + 128Mi requested, 256Mi + 256Mi limited; 128Mi used is 50% of the request, 25% of the limit (not 100% and 50%).
+    const row = podsTable({ items: [meshed] }, metric("100m", "128Mi"), "c", NOW).rows[0]!
+    expect(row.cells.slice(7, 12)).toEqual(["50", "25", "128", "50", "25"])
+  })
+
   test("without metrics-server usage is a dash, never zero", () => {
     const row = podsTable({ items: [pod()] }, undefined, "c", NOW).rows[0]!
     expect(row.cells.slice(6, 12)).toEqual(["-", "-", "-", "-", "-", "-"])

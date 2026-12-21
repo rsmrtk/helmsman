@@ -25,6 +25,17 @@ describe("the way in: services and ingresses", () => {
     expect(out).toContain("selector app=checkout")
     expect(out).toContain("in hm: namespace app › Network › Services › checkout")
   })
+  test("an unrelated workload is never called the likely fix", () => {
+    const out = text(world(pod("p-1", { app: "postgres" }), dep("postgres", 1, 1), svc("api", { app: "api" })))
+    expect(out).toContain("service app/api   selects no pod")
+    expect(out).not.toContain("likely fix")
+  })
+  test("the control-plane scrape services of kube-prometheus-stack are not a problem users feel", () => {
+    const s = { kind: "Service", metadata: { name: "kube-prometheus-stack-kube-etcd", namespace: "kube-system", labels: { "app.kubernetes.io/part-of": "kube-prometheus-stack" } }, spec: { selector: { component: "etcd" }, ports: [{ port: 2381 }] } }
+    const out = text(world(s))
+    expect(out).not.toContain("USERS ARE AFFECTED")
+    expect(out).not.toContain("selects no pod")
+  })
   test("an ingress with a backend that does not exist, a port that does not exist, or nobody behind it", () => {
     expect(text(world(ing("nope")))).toContain("backend nope not found")
     expect(text(world(ing("a"), svc("a", { app: "a" }, "app", { port: 9999 }), pod("a-1", { app: "a" })))).toContain("has no port 80")
@@ -270,5 +281,38 @@ describe("one clear answer: broken, degraded, recovering or healthy", () => {
     const { lines, targets } = triageModel(world(dep("a", 0, 0)), "", NOW)
     expect(Object.values(targets).length).toBe(1)
     expect(lines[Number(Object.keys(targets)[0])]).toContain("deployment app/a")
+  })
+})
+
+describe("scale to zero by an autoscaler is idle, not broken", () => {
+  const hpa = (name: string, target: string, reason = "ScalingDisabled", current = 0) => ({
+    kind: "HorizontalPodAutoscaler", metadata: meta(name),
+    spec: { scaleTargetRef: { kind: "Rollout", name: target }, maxReplicas: 5 },
+    status: { currentReplicas: current, conditions: [{ type: "ScalingActive", status: "False", reason }] },
+  })
+  test("services of a workload that KEDA keeps at zero, and its HPA, do not break the cluster", () => {
+    const out = text(world(svc("worker", { app: "worker" }), svc("worker-canary", { app: "worker" }), hpa("keda-hpa-worker", "worker")))
+    expect(out).not.toContain("USERS ARE AFFECTED")
+    expect(out).not.toContain("DEGRADED")
+    expect(out).not.toContain("not scaling")
+    expect(out).not.toContain("selects no pod")
+  })
+  test("KEDA reports FailedGetExternalMetric for a moment after it scales to zero: still idle", () => {
+    const out = text(world(svc("worker", { app: "worker" }), svc("worker-canary", { app: "worker" }), hpa("keda-hpa-worker", "worker", "FailedGetExternalMetric")))
+    expect(out).not.toContain("USERS ARE AFFECTED")
+    expect(out).not.toContain("DEGRADED")
+  })
+  test("the same failure with replicas running is still a problem", () => {
+    expect(text(world(hpa("keda-hpa-worker", "worker", "FailedGetExternalMetric", 2)))).toContain("not scaling: FailedGetExternalMetric")
+  })
+  test("a deployment at zero under an idle autoscaler is not a problem", () => {
+    const out = text(world(dep("worker", 0, 0), hpa("keda-hpa-worker", "worker")))
+    expect(out).not.toContain("scaled to 0   ")
+    expect(collect(world(dep("worker", 0, 0), hpa("keda-hpa-worker", "worker")), NOW).filter((f) => f.rank < 3)).toEqual([])
+  })
+  test("without an autoscaler it still is a problem, and so is a real metrics failure", () => {
+    expect(text(world(svc("worker", { app: "worker" })))).toContain("selects no pod")
+    expect(text(world(hpa("h", "api", "FailedGetResourceMetric")))).toContain("not scaling: FailedGetResourceMetric")
+    expect(text(world(svc("api", { app: "api" }), hpa("keda-hpa-worker", "worker")))).toContain("selects no pod")
   })
 })

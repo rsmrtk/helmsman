@@ -39,7 +39,7 @@ export function collect(it: Items, now = new Date()): Finding[] {
         let next = p.next ?? ""
         if (kind === "services" && p.rank === 1 && p.text === "selects no pod") {
           const best = selectorCandidates(o, it.pods ?? [], [...(it.deployments ?? []), ...(it.statefulsets ?? []), ...(it.daemonsets ?? [])])[0]
-          if (best) next = `likely fix: selector ${selectorText(best.selector)} (${best.from}, ${best.ready}/${best.pods} pods ready); press f on the service`
+          if (best?.related) next = `likely fix: selector ${selectorText(best.selector)} (${best.from}, ${best.ready}/${best.pods} pods ready); press f on the service`
         }
         const f: Finding = { rank: p.rank, kind, who: `${SINGULAR[kind] ?? kind} ${ref(o)}`, why: p.text, next, where: where(kind, o), ref: ref(o) }
         ;(kind === "pods" ? pods : found).push(f)
