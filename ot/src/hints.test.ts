@@ -19,7 +19,7 @@ test("the keys that used to live only in the help screen are on the page that ne
 })
 
 test("a change key says it needs :rw while you are read-only, and not otherwise", () => {
-  expect(text(hintsFor({ type: "table", kind: "deployments" }, { readOnly: true }))).toContain("scale (:rw)")
+  expect(text(hintsFor({ type: "table", kind: "deployments" }, { readOnly: true }))).toContain("scale / масштаб (:rw)")
   expect(text(hintsFor({ type: "table", kind: "deployments" }, { readOnly: false }))).not.toContain(":rw")
 })
 
@@ -51,4 +51,10 @@ test("a logs page names the keys that switch container, previous run and line co
   expect(keys).toContain("[ ]")
   expect(keys).toContain("p")
   expect(keys).toContain("t")
+})
+
+test("every hint is in English and Ukrainian together", () => {
+  expect(text(hintsFor({ type: "table", kind: "deployments" }))).toContain("scale / масштаб")
+  expect(text(hintsFor({ type: "table", kind: "deployments" }, { readOnly: true }))).toContain("scale / масштаб (:rw)")
+  expect(text(hintsFor({ type: "table", kind: "pods" }))).toContain("logs / логи")
 })

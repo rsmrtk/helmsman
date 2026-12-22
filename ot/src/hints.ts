@@ -11,7 +11,59 @@ const ENTER: Record<string, string> = {
 }
 const SYNTHETIC = new Set(["home", "nshome", "category", "clusterwide"])
 
-export function hintsFor(view: { type: string; kind?: string; name?: string; logCtx?: unknown }, opts: { readOnly?: boolean; selecting?: boolean; wide?: boolean } = {}): Hint[] {
+// Every hint says what the key does in English and in Ukrainian, side by side: "scale / масштаб". A text with no entry stays English.
+const UK: Record<string, string> = {
+  "all keys": "усі клавіші",
+  "all values (from the list)": "усі значення (зі списку)",
+  "back": "назад",
+  "click to reveal a value, Hide to hide it": "клік показує значення, Hide ховає",
+  "container": "контейнер",
+  "containers": "контейнери",
+  "copy all": "копіювати все",
+  "copy selection": "копіювати виділене",
+  "cordon, uncordon, drain": "закрити, відкрити, злити",
+  "describe": "опис",
+  "diagnose": "діагноз",
+  "endpoint slices": "зрізи ендпоінтів",
+  "events": "події",
+  "filter": "фільтр",
+  "fix selector": "виправити селектор",
+  "fold": "згорнути",
+  "its pods": "його поди",
+  "lines": "рядки",
+  "logs of this container": "логи цього контейнера",
+  "logs": "логи",
+  "next/prev error": "наступна/попередня помилка",
+  "open it": "відкрити",
+  "open": "відкрити",
+  "owner": "власник",
+  "pick a problem": "обери проблему",
+  "pods that read it": "поди, що його читають",
+  "pods": "поди",
+  "previous run": "попередній запуск",
+  "previous": "попередній",
+  "raw json": "сирий json",
+  "relations": "зв'язки",
+  "replica sets": "репліка-сети",
+  "restart": "перезапуск",
+  "reveal values": "показати значення",
+  "rollout": "розгортання",
+  "scale": "масштаб",
+  "scroll": "прокрутка",
+  "services": "сервіси",
+  "sideways": "вбік",
+  "top, bottom": "верх, низ",
+  "traffic path": "шлях трафіку",
+  "undo": "відкат",
+  "use this cluster": "обрати цей кластер",
+  "who changed it": "хто змінив",
+  "who wrote (audit log)": "хто писав (audit log)",
+  "who wrote here (24 h)": "хто писав тут (24 год)",
+  "worth knowing": "варто знати",
+  "wrap": "перенос",
+}
+
+function rawHintsFor(view: { type: string; kind?: string; name?: string; logCtx?: unknown }, opts: { readOnly?: boolean; selecting?: boolean; wide?: boolean } = {}): Hint[] {
   const back: Hint = { key: "esc", desc: "back" }
   const more: Hint = { key: "?", desc: "all keys" }
   if (view.type === "text") {
@@ -41,6 +93,15 @@ export function hintsFor(view: { type: string; kind?: string; name?: string; log
   else if (kind === "nodes") out.push({ key: "c u r", desc: "cordon, uncordon, drain" + rw })
   out.push({ key: "d", desc: "describe" }, { key: "e", desc: "events" }, { key: "/", desc: "filter" })
   return out.concat(more)
+}
+
+export function hintsFor(view: Parameters<typeof rawHintsFor>[0], opts: Parameters<typeof rawHintsFor>[1] = {}): Hint[] {
+  return rawHintsFor(view, opts).map((h) => {
+    const rw = h.desc.endsWith(" (:rw)")
+    const base = rw ? h.desc.slice(0, -6) : h.desc
+    const uk = UK[base]
+    return uk ? { ...h, desc: `${base} / ${uk}${rw ? " (:rw)" : ""}` } : h
+  })
 }
 
 // "enter replica sets · space relations · …", cut at the width on a whole hint so no key is ever shown half.
