@@ -63,6 +63,12 @@ if (process.stdout.isTTY) {
       writeSync(1, reset)
     } catch {}
   })
+  // The same on the way IN: a terminal a crashed program left in mouse mode would print every mouse move as text while hm is still loading, so mouse
+  // reporting is turned off first (the screen turns it on again when it starts) and the tty stops echoing meanwhile.
+  try {
+    writeSync(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")
+    if (process.stdin.isTTY) process.stdin.setRawMode(true)
+  } catch {}
   for (const sig of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(sig, () => process.exit(0))
 }
 ;(await import("./prof")).startLoopMonitor()
