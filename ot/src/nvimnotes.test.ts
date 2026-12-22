@@ -29,6 +29,12 @@ for _, id in pairs(vim.api.nvim_get_namespaces()) do
     local t = ""
     for _, c in ipairs(d.virt_text or {}) do t = t .. c[1] end
     if t ~= "" then out[#out + 1] = (m[2] + 1) .. " eol " .. t end
+    -- the notes are rows under the line now: one entry per row, so was and now stay on rows of their own
+    for _, row in ipairs(d.virt_lines or {}) do
+      local r = ""
+      for _, c in ipairs(row) do r = r .. c[1] end
+      out[#out + 1] = (m[2] + 1) .. " note " .. r
+    end
     if d.sign_text then out[#out + 1] = (m[2] + 1) .. " sign " .. vim.trim(d.sign_text) end
   end
 end
@@ -40,12 +46,12 @@ vim.cmd("qa!")`)
   expect(run.exitCode).toBe(0)
   const out = Bun.file(join(root, "out.txt"))
   return out.text().then((text) => {
-    expect(text).toContain("6 eol")
-    expect(text).toContain("was (not there)")
-    expect(text).toContain("now Always")
+    expect(text).toContain("6 note")
+    expect(text).toMatch(/was\s+\(not there\)/)
+    expect(text).toMatch(/now\s+Always/)
     expect(text).toContain("6 sign ↩")
     expect(text).not.toContain("created by")
     expect(text).not.toContain("resourceVersion")
-    expect(text).not.toMatch(/^3 eol/m)
+    expect(text).not.toMatch(/^3 (eol|note)/m)
   })
 })

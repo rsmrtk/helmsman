@@ -13,7 +13,14 @@ o.cursorline = true
 o.expandtab = true
 o.shiftwidth = 2
 o.tabstop = 2
-o.wrap = false
+o.wrap = true -- a long value wraps inside the window instead of running off to the right
+o.linebreak = true -- at a space, not in the middle of a word
+o.breakindent = true -- the wrapped part stays under its own key, as in an IDE's soft wrap
+o.breakindentopt = "shift:2"
+o.showbreak = "\u{21aa} "
+o.sidescrolloff = 0
+o.scrolloff = 3
+o.smoothscroll = true
 o.splitright = true
 o.showmode = false
 o.laststatus = 3
@@ -75,6 +82,30 @@ local function hhmm(t)
   return os.date("%H:%M", utc + offset + 0)
 end
 
+-- What a row of virtual text may be: the window's width, so nothing runs off to the right (virtual text does not wrap). Cut at the width with an ellipsis.
+local function view_width(buf)
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then return math.max(40, vim.o.columns - 40) end
+  local wi = vim.fn.getwininfo(win)[1]
+  return math.max(30, vim.api.nvim_win_get_width(win) - (wi and wi.textoff or 0) - 2)
+end
+
+local function clamp(row, width)
+  local out, used = {}, 0
+  for _, c in ipairs(row) do
+    local w = vim.fn.strdisplaywidth(c[1])
+    if used + w <= width then
+      out[#out + 1] = c
+      used = used + w
+    else
+      local keep = width - used - 1
+      if keep > 0 then out[#out + 1] = { vim.fn.strcharpart(c[1], 0, keep) .. "\u{2026}", c[2] } end
+      break
+    end
+  end
+  return out
+end
+
 local line_notes = {} -- buffer -> line -> { was, now }; a Lua table, because vim.b turns integer keys into a list of nils
 
 local function mark(buf)
@@ -94,23 +125,26 @@ local function mark(buf)
     if m.line <= count and m.kind == "hand" and not m.created then quiet = true end
   end
   local noted = {}
+  local width = view_width(buf)
+  -- the note goes under the line, short rows that fit the window: what was written, then was and now (or the chart's value) one under the other
   local function note(line, m)
     local n = notes[line]
-    local chunks = {}
+    local pad = ((vim.api.nvim_buf_get_lines(buf, line - 1, line, false)[1] or ""):match("^%s*") or "") .. "  "
+    local rows = {}
     if m then
-      chunks[#chunks + 1] = { "   \u{270e} " .. (m.created and "created by " or "changed by hand: ") .. m.who .. " " .. hhmm(m.time) .. (m.chart and ("   chart: " .. m.chart) or ""), "HmHandText" }
+      rows[#rows + 1] = { { pad .. "\u{270e} " .. (m.created and "created by " or "changed by hand \u{00b7} ") .. m.who .. " " .. hhmm(m.time), "HmHandText" } }
     else
-      chunks[#chunks + 1] = { "   \u{270e} changed", "HmHandText" }
+      rows[#rows + 1] = { { pad .. "\u{270e} changed", "HmHandText" } }
     end
-    if not n and m and not m.created then chunks[#chunks + 1] = { "   (the old value is not recorded anywhere)", "Comment" } end
     if n then
-      chunks[#chunks + 1] = { "   was ", "Comment" }
-      chunks[#chunks + 1] = { n.was, "HmSumWas" }
-      chunks[#chunks + 1] = { "  \u{2192}  now ", "Comment" }
-      chunks[#chunks + 1] = { n.now, "HmSumNow" }
-      chunks[#chunks + 1] = { "   SPACE r puts it back", "Comment" }
+      rows[#rows + 1] = { { pad .. "  was  ", "Comment" }, { " " .. n.was .. " ", "HmSumWas" } }
+      rows[#rows + 1] = { { pad .. "  now  ", "Comment" }, { " " .. n.now .. " ", "HmSumNow" }, { "   SPACE r puts it back", "Comment" } }
+    elseif m and not m.created then
+      if m.chart then rows[#rows + 1] = { { pad .. "  chart ", "Comment" }, { " " .. m.chart .. " ", "HmSumNow" } } end
+      rows[#rows + 1] = { { pad .. "  the old value is not recorded anywhere", "Comment" } }
     end
-    vim.api.nvim_buf_set_extmark(buf, ns, line - 1, 0, { line_hl_group = "HmHandLine", virt_text = chunks, virt_text_pos = "eol" })
+    for i, r in ipairs(rows) do rows[i] = clamp(r, width) end
+    vim.api.nvim_buf_set_extmark(buf, ns, line - 1, 0, { line_hl_group = "HmHandLine", virt_lines = rows, virt_lines_above = false })
     noted[line] = true
   end
   for _, m in ipairs(info.marks or {}) do
@@ -169,6 +203,14 @@ vim.opt.foldcolumn = "0" -- the digits of a fold column say nothing here; za sti
 vim.opt.pumblend = 8
 vim.opt.winblend = 0
 
+-- The last line of the file stays the last thing on the screen: the wheel and <C-e> do not scroll on into the empty black below it.
+for _, key in ipairs({ "<ScrollWheelDown>", "<C-e>" }) do
+  vim.keymap.set({ "n", "v" }, key, function()
+    if vim.fn.line("w$") >= vim.fn.line("$") then return "" end
+    return key
+  end, { expr = true, remap = false, desc = "scroll down, but not past the end" })
+end
+
 -- ---- the layout: sidebar, tabs, status ----------------------------------------------------------------------------------------
 
 if not vim.env.HM_NO_PLUGINS then
@@ -191,6 +233,19 @@ if not vim.env.HM_NO_PLUGINS then
           cmdline = { view = "cmdline_popup" },
           presets = { command_palette = true, long_message_to_split = true, lsp_doc_border = true },
           lsp = { progress = { enabled = false }, hover = { enabled = false }, signature = { enabled = false } },
+        },
+      },
+      -- Search Everywhere: the file by name, and the text in every manifest of the session (rg is what looks; it only reads)
+      {
+        "nvim-telescope/telescope.nvim", branch = "master", dependencies = { "nvim-lua/plenary.nvim" }, cmd = "Telescope",
+        keys = {
+          { "<leader>ff", "<cmd>Telescope find_files<cr>", desc = "find a manifest by name" },
+          { "<leader>fg", "<cmd>Telescope live_grep<cr>", desc = "find text in every manifest" },
+          { "<leader>fb", "<cmd>Telescope buffers<cr>", desc = "open files" },
+        },
+        opts = {
+          defaults = { layout_strategy = "horizontal", layout_config = { prompt_position = "top", width = 0.92, height = 0.85 }, sorting_strategy = "ascending", path_display = { "truncate" } },
+          pickers = { find_files = { hidden = false } },
         },
       },
       -- the keys that exist, shown when you pause after SPACE: nothing to remember
@@ -459,8 +514,8 @@ end
 vim.api.nvim_set_hl(0, "HmButton", { bg = "#92b3f4", fg = "#04060a", bold = true })
 vim.api.nvim_set_hl(0, "HmSumTitle", { fg = "#92b3f4", bold = true })
 vim.api.nvim_set_hl(0, "HmSumText", { fg = "#eeeeee" })
-vim.api.nvim_set_hl(0, "HmSumWas", { fg = "#e5738a", bold = true })
-vim.api.nvim_set_hl(0, "HmSumNow", { fg = "#7fd88f", bold = true })
+vim.api.nvim_set_hl(0, "HmSumWas", { fg = "#ff8fa3", bg = "#3b1c26", bold = true })
+vim.api.nvim_set_hl(0, "HmSumNow", { fg = "#8ee6a0", bg = "#173323", bold = true })
 
 local function when(t)
   if not t then return "" end
@@ -528,10 +583,12 @@ local function summary(buf, info, list, old, new)
       end
       local sa, ca, sb, cb = h[1], h[2], h[3], h[4] -- as vim.diff gives them: start and count in the old text, start and count in the new
       local where = path_of(new, math.max(1, math.min(sb, #new)))
+      if where:match("resourceVersion$") then goto continue end -- the server renumbers it on every write: not a change anyone made
       local was = ca > 0 and value_of(old[sa], ca - 1) or "(not there)"
       local now = cb > 0 and value_of(new[sb], cb - 1) or "(removed)"
       local wasW, nowW = info.pending and "deployed " or "was ", info.pending and "next release " or "now "
       out[#out + 1] = { { "  " .. where .. ":   ", "HmSumText" }, { wasW, "Comment" }, { was, "HmSumWas" }, { "   \u{2192}   " .. nowW, "Comment" }, { now, "HmSumNow" } }
+      ::continue::
     end
     if info.pending then
       out[#out + 1] = { { "  Red is deployed now, green is what the next release makes. Release it with:", "Comment" } }
@@ -576,6 +633,8 @@ local function summary(buf, info, list, old, new)
   end
   out[#out + 1] = { { "", "Normal" } }
   -- under the first line: Neovim does not draw virtual lines above the very first line of a window
+  local sw = view_width(buf)
+  for i, r in ipairs(out) do out[i] = clamp(r, sw) end
   pcall(vim.api.nvim_buf_set_extmark, buf, ins, 0, 0, { virt_lines = out, virt_lines_above = false })
 end
 
@@ -623,9 +682,11 @@ local function inline(buf)
   hunks[buf] = {}
   for _, h in ipairs(list) do
     local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+    if ca == 1 and cb == 1 and (old[sa] or ""):match("^%s*resourceVersion:") then goto next_hunk end -- the server renumbers it on every write
     table.insert(hunks[buf], { sa = sa, ca = ca, sb = sb, cb = cb })
     local virt = {}
-    for i = sa, sa + ca - 1 do virt[#virt + 1] = { { "  \u{2212} " .. old[i], "HmOldLine" } } end
+    local hw = view_width(buf)
+    for i = sa, sa + ca - 1 do virt[#virt + 1] = clamp({ { "  \u{2212} " .. old[i], "HmOldLine" } }, hw) end
     local row = (cb > 0 and sb or sb + 1) - 1 -- a pure removal has no line of its own: it goes under the line before
     if #virt > 0 then
       pcall(vim.api.nvim_buf_set_extmark, buf, ins, math.max(row, 0), 0, { virt_lines = virt, virt_lines_above = cb > 0 or sb == 0 })
@@ -633,6 +694,7 @@ local function inline(buf)
     for r = sb, sb + cb - 1 do
       pcall(vim.api.nvim_buf_set_extmark, buf, ins, r - 1, 0, { line_hl_group = "HmNewLine", priority = 50 })
     end
+    ::next_hunk::
   end
 end
 
