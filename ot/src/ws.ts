@@ -264,7 +264,7 @@ export function baselineFor(obj: any, chart?: any, previous?: any, revision?: { 
     label = o.tool === "argo" ? "what Argo CD last applied" : o.tool ? `what ${o.tool} last applied` : "what kubectl apply last sent"
     wanted = handPaths.map((path) => ({ path, value: getPath(lastApplied, path) }))
   } else if (o.source === "release" && chart && previous) {
-    label = `the previous revision${revision?.previous ? " " + revision.previous : ""} of release ${o.release ?? ""}`.trim()
+    label = o.tool === "argo" ? `the previous release of the Argo CD application${revision?.previous ? " (git " + revision.previous + ")" : ""}` : `the previous revision${revision?.previous ? " " + revision.previous : ""} of release ${o.release ?? ""}`.trim()
     wanted = diffLeaves(previous, chart).filter((d) => !/^(metadata|status)(\.|$)/.test(d.path)).map((d) => ({ path: d.path, value: d.a }))
   }
   const restored = JSON.parse(JSON.stringify(live))

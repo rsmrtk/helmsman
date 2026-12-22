@@ -44,7 +44,7 @@ import { manifestObject, originOf, originReport, withoutClusterRbac, type Releas
 import { changeFile, changeSet, GROUPS, lastBurstCount } from "./changeset"
 import { changedIn, historyFile, historyRoot, linesChanged, forget, isLeaderLease, previousVersion, record as recordSeen, versionsOf } from "./history"
 import { baseDir, origDir, changedFiles, diffText, EDIT_KINDS, EDIT_KINDS_CLUSTER, historyEntries, markSyncError, metaPath, pendingEntries, sessionDir, type Entry, syncSession, withoutVersion, withVersion, writeSession, type GroupMeta, type Revision } from "./editws"
-import { argoChartOf } from "./argosrc"
+import { argoCharts } from "./argosrc"
 import { chartFingerprint, loadChartConfig, manifestObjects, pendingBetween, type Pending } from "./charts"
 import { auditQuery, feedQuery, auditReport, eksOf, parseAuditRows } from "./audit"
 import { cachedManifest, parseReleaseRows, parseReleaseTable, parseSecretNames, revisionsOf, type ReleaseRow } from "./helmcache"
@@ -1441,11 +1441,11 @@ export function App(props: { start?: string } = {}) {
       return text ? manifestObject(text, o.kind, o.metadata.name) : undefined
     }
     // an Argo application has no helm release: its "chart" is what its source renders to (in the background; the next read of the session has it)
-    const argo = argoChartOf(items, async (name) => JSON.parse(await kubectl(["-n", "argocd", "get", "application", name, "-o", "json"], ctx)), ctx ?? "", (m) => say(m, true))
+    const argo = argoCharts(items, async (name) => JSON.parse(await kubectl(["-n", "argocd", "get", "application", name, "-o", "json"], ctx)), ctx ?? "", (m) => say(m, true))
     return {
       history,
-      chartOf: (o) => object(manifests, o) ?? argo(o),
-      previousOf: (o) => ({ previous: object(before, o), revision: revs.get(`${o.metadata?.namespace}/${o.metadata?.annotations?.["meta.helm.sh/release-name"]}`) }),
+      chartOf: (o) => object(manifests, o) ?? argo.chartOf(o),
+      previousOf: (o) => (o.metadata?.annotations?.["meta.helm.sh/release-name"] ? { previous: object(before, o), revision: revs.get(`${o.metadata?.namespace}/${o.metadata?.annotations?.["meta.helm.sh/release-name"]}`) } : argo.previousOf(o)),
     }
   }
 
@@ -1617,6 +1617,17 @@ export function App(props: { start?: string } = {}) {
     )
   }
 
+  // `rollouts.argoproj.io,scaledobjects.keda.sh`: those of them the cluster has (read once per cluster)
+  const customKindsCache = new Map<string, string>()
+  const customKinds = async (ctx: string | undefined) => {
+    const key = ctx ?? ""
+    if (customKindsCache.has(key)) return customKindsCache.get(key)!
+    const names = (await kubectl(["api-resources", "-o", "name", "--verbs=list"], ctx).catch(() => "")).split("\n")
+    const have = ["rollouts.argoproj.io", "scaledobjects.keda.sh"].filter((n) => names.includes(n)).join(",")
+    customKindsCache.set(key, have)
+    return have
+  }
+
   // Changes: straight into the editor, with what was written by a person or a release as the tree: Drifted (violet), Hands (red), Helm (blue).
   const changesSession = () => {
     const ctx = cluster() || undefined
@@ -1625,7 +1636,11 @@ export function App(props: { start?: string } = {}) {
       async (fresh) => {
         // what the last read of the cluster saw, when it was a few seconds ago: no call to the cluster at all
         const seen = !fresh && trackedRaw && trackedRaw.key === (cluster() ?? "") && Date.now() - trackedRaw.at < FRESH_MS ? trackedRaw.items : undefined
-        const all = seen ?? ((JSON.parse(await kubectl(["get", `${EDIT_KINDS},${EDIT_KINDS_CLUSTER}`, "-A", "-o", "json", "--show-managed-fields"], ctx)).items ?? []) as any[])
+        const base = seen ?? ((JSON.parse(await kubectl(["get", `${EDIT_KINDS},${EDIT_KINDS_CLUSTER}`, "-A", "-o", "json", "--show-managed-fields"], ctx)).items ?? []) as any[])
+        // the kinds of the rollout controller and of KEDA, when the cluster has them: a release changes a rollout's strategy, not a deployment's
+        const custom = await customKinds(ctx)
+        const more = custom ? (((JSON.parse(await kubectl(["get", custom, "-A", "-o", "json", "--show-managed-fields"], ctx).catch(() => '{"items":[]}')).items ?? []) as any[])) : []
+        const all = [...base, ...more]
         // the releases first: what is "drifted" is decided by comparing values with the chart, not by who wrote a field
         const release = await loadReleaseData(all, undefined, ctx)
         // what hm saw of each object before: the older version of a changed one is its "was" and its History
