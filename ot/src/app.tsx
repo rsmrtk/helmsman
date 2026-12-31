@@ -1488,14 +1488,15 @@ export function App(props: { start?: string } = {}) {
   type Plan = { items: any[]; place?: (o: any) => string; groups?: GroupMeta[]; release?: ReleaseData; extra?: Entry[]; target: (infos: FileInfo[]) => string | undefined }
 
   // Opens the editor on a session, and when it closes shows what was changed and asks before it applies it.
-  const runEditor = async (what: { kind: string; name: string; ns?: string; label: string; dir: string; intro: string }, load: (fresh?: boolean) => Promise<Plan>) => {
+  // `ask`: say what is about to open and wait for a yes, for the entries a stray click or Enter can reach (the header chip, a restored cursor on a home row).
+  const runEditor = async (what: { kind: string; name: string; ns?: string; label: string; dir: string; intro: string }, load: (fresh?: boolean) => Promise<Plan>, ask = false) => {
     const ctx = cluster() || undefined
     let session: ReturnType<typeof writeSession> | undefined
     let releaseData: ReleaseData | undefined // what the releases say, kept for the apply: it hands restored fields back to them
     // opening only reads (it is allowed in read-only mode and asks nothing): the apply after it is what asks
     await guard(
       { action: "edit", kind: what.kind, name: what.name, namespace: what.ns, detail: `open ${what.label} in the editor (nothing is applied until the diff is confirmed)`, mutating: false },
-      undefined,
+      ask ? { level: "low" as const, lines: [`${MARK.muted}opens nvim; nothing is applied until you confirm a diff`] } : undefined,
       async () => {
         try {
           const plan = await load(false)
@@ -1538,6 +1539,7 @@ export function App(props: { start?: string } = {}) {
           return { ok: false, error: String((error as Error)?.message ?? error) }
         }
       },
+      { confirm: ask, yes: "Yes, open the editor" },
     )
     if (!session) return
     const changed = changedFiles(what.dir, session.infos)
@@ -1629,7 +1631,7 @@ export function App(props: { start?: string } = {}) {
   }
 
   // Changes: straight into the editor, with what was written by a person or a release as the tree: Drifted (violet), Hands (red), Helm (blue).
-  const changesSession = () => {
+  const changesSession = (ask = false) => {
     const ctx = cluster() || undefined
     return runEditor(
       { kind: "changes", name: "changes", label: "the changes of the cluster", dir: sessionDir(ctx ?? "current", "_changes"), intro: "opens what changed in the cluster (by a release, by a hand, drifted from a release) in nvim" },
@@ -1675,6 +1677,7 @@ export function App(props: { start?: string } = {}) {
           target: (infos) => infos[0]?.file,
         }
       },
+      ask,
     )
   }
 
@@ -2029,7 +2032,7 @@ export function App(props: { start?: string } = {}) {
     switch (v.kind) {
       case "home":
         if (row.name === "problems") return triageScreen()
-        if (row.name === "changes") return void changesSession()
+        if (row.name === "changes") return void changesSession(true)
         if (row.name === "namespaces") return push({ type: "table", kind: "namespaces", filter: "" })
         if (row.name === "nodes") return push({ type: "table", kind: "nodes", filter: "" })
         if (row.name === "database") return dbScreen()
@@ -3188,7 +3191,7 @@ export function App(props: { start?: string } = {}) {
       cachedAt: staleAt(),
       drifted: drifted(),
       cost: costChip(loadCostRates()[cluster() || i?.context || ""], upFrom()),
-      onDrifted: () => void changesSession(),
+      onDrifted: () => void changesSession(true),
     })
   }
 

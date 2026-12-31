@@ -15,7 +15,10 @@ test("the header line shows the drifted chip next to the health badge, and a cli
   const row = setup.captureCharFrame().split("\n")[0]!
   expect(row).toContain("● ok")
   expect(row).toContain("2 drifted")
-  await setup.mockMouse.click(60, 0)
+  // a release elsewhere on the row is not a click on the chip: it used to open the editor
+  await setup.mockMouse.click(2, 0)
+  expect(opened).toBe(0)
+  await setup.mockMouse.click(row.indexOf("2 drifted") + 1, 0)
   expect(opened).toBe(1)
   setup.renderer.destroy()
 })

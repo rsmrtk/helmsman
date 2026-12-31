@@ -113,18 +113,29 @@ export function headerLine(input: {
     const drift = driftChip(input.drifted)
     const cached = input.cachedAt ? `◌ from ${new Date(input.cachedAt).toTimeString().slice(0, 5)}, refreshing` : ""
     const plain = `${chip ? ` ${chip}   ` : ""}${input.context}  ${mode}   ${k8s}   v${input.app}${badge ? "   " + badge : ""}${drift ? "   " + drift : ""}${input.cost ? "   " + input.cost : ""}${cached ? "   " + cached : ""}`
+    // Only the drifted chip is clickable: the handler used to sit on the whole row, so a release anywhere on it (the second delivery of a
+    // click that started elsewhere, the end of a drag) opened the editor.
     return (
-      <text wrapMode="none" onMouseUp={drift && input.onDrifted ? click(input.onDrifted) : undefined}>
-        <span>{centred(plain)}</span>
-        {chip ? <span style={{ fg: PAL.black, bg: PAL.orange, bold: true }}>{` ${chip} `}</span> : null}
-        <span style={{ fg: PAL.white, bold: true }}>{(chip ? "  " : "") + input.context}</span>
-        <span style={{ fg: input.readOnly ? PAL.darkOrange : PAL.navajo }}>{"  " + mode}</span>
-        <span style={{ fg: PAL.slate }}>{"   " + k8s + "   v" + input.app}</span>
-        {badge ? <span style={{ fg: b!.level === "broken" ? PAL.orangeRed : b!.level === "healthy" ? PAL.navajo : PAL.darkOrange, bold: true }}>{"   " + badge}</span> : null}
-        {drift ? <span style={{ fg: PAL.purple, bold: true }}>{"   " + drift}</span> : null}
-        {input.cost ? <span style={{ fg: PAL.darkOrange }}>{"   " + input.cost}</span> : null}
-        {cached ? <span style={{ fg: PAL.slate }}>{"   " + cached}</span> : null}
-      </text>
+      <box flexDirection="row" flexShrink={0}>
+        <text wrapMode="none" flexShrink={0}>
+          <span>{centred(plain)}</span>
+          {chip ? <span style={{ fg: PAL.black, bg: PAL.orange, bold: true }}>{` ${chip} `}</span> : null}
+          <span style={{ fg: PAL.white, bold: true }}>{(chip ? "  " : "") + input.context}</span>
+          <span style={{ fg: input.readOnly ? PAL.darkOrange : PAL.navajo }}>{"  " + mode}</span>
+          <span style={{ fg: PAL.slate }}>{"   " + k8s + "   v" + input.app}</span>
+          {badge ? <span style={{ fg: b!.level === "broken" ? PAL.orangeRed : b!.level === "healthy" ? PAL.navajo : PAL.darkOrange, bold: true }}>{"   " + badge}</span> : null}
+          {drift ? <span>{"   "}</span> : null}
+        </text>
+        {drift ? (
+          <text wrapMode="none" flexShrink={0} onMouseUp={input.onDrifted ? click(input.onDrifted) : undefined}>
+            <span style={{ fg: PAL.purple, bold: true }}>{drift}</span>
+          </text>
+        ) : null}
+        <text wrapMode="none" flexShrink={0}>
+          {input.cost ? <span style={{ fg: PAL.darkOrange }}>{"   " + input.cost}</span> : null}
+          {cached ? <span style={{ fg: PAL.slate }}>{"   " + cached}</span> : null}
+        </text>
+      </box>
     )
   }
   if (input.index === 2 && input.subline !== undefined)
