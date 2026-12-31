@@ -58,9 +58,21 @@ try {
 if (process.stdout.isTTY) {
   const { writeSync } = await import("node:fs")
   const reset = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l"
+  // Mouse moves already queued on the terminal's input when hm leaves are read by the shell afterwards and printed as text, so after the reset
+  // the input is thrown away: a short wait for the moves still in flight, then tcflush(TCIFLUSH). shortcut: 40 ms fixed wait, raise it over a slow ssh link.
+  let flushInput: (() => void) | undefined
+  try {
+    const { dlopen } = await import("bun:ffi")
+    const { tcflush } = dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { tcflush: { args: ["i32", "i32"], returns: "i32" } }).symbols
+    flushInput = () => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40)
+      tcflush(0, 1)
+    }
+  } catch {} // no FFI here: the reset alone, as before
   process.on("exit", () => {
     try {
       writeSync(1, reset)
+      if (process.stdin.isTTY) flushInput?.()
     } catch {}
   })
   // The same on the way IN: a terminal a crashed program left in mouse mode would print every mouse move as text while hm is still loading, so mouse
