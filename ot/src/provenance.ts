@@ -182,18 +182,39 @@ export function getPath(obj: any, path: string): unknown {
 const show = (v: unknown) => (v === undefined ? "(not set)" : typeof v === "string" ? v : JSON.stringify(v))
 
 // `helm get manifest` is several YAML documents: the one for this object.
+// A release manifest is parsed once per text: every object of a release asks for its own document, and splitting and parsing the whole
+// manifest for each of them froze the screen for ~1 s after every read of the cluster (190 lookups in a 2 MB argocd manifest). The first
+// document of a kind/name wins, as before. shortcut: kept by total manifest text (24 MB, about 5x that in memory), oldest dropped first: a count
+// limit thrashed when a cluster had one more release than the limit. Raise it if a cluster has more live releases than fit.
+const MANIFEST_TEXT_KEPT = 24 * 1024 * 1024
+const manifestDocs = new Map<string, Map<string, any>>()
+let manifestTextKept = 0
 export function manifestObject(manifest: string, kind: string, name: string): any {
-  for (const doc of manifest.split(/^---\s*$/m)) {
-    if (!doc.trim()) continue
-    let parsed: any
-    try {
-      parsed = (globalThis as any).Bun?.YAML?.parse(doc)
-    } catch {
-      continue
+  let docs = manifestDocs.get(manifest)
+  if (!docs) {
+    docs = new Map()
+    for (const doc of manifest.split(/^---\s*$/m)) {
+      if (!doc.trim()) continue
+      let parsed: any
+      try {
+        parsed = (globalThis as any).Bun?.YAML?.parse(doc)
+      } catch {
+        continue
+      }
+      if (parsed?.kind && parsed?.metadata?.name) {
+        const key = `${parsed.kind}/${parsed.metadata.name}`
+        if (!docs.has(key)) docs.set(key, parsed)
+      }
     }
-    if (parsed?.kind === kind && parsed?.metadata?.name === name) return parsed
+    while (manifestDocs.size && manifestTextKept + manifest.length > MANIFEST_TEXT_KEPT) {
+      const oldest = manifestDocs.keys().next().value as string
+      manifestTextKept -= oldest.length
+      manifestDocs.delete(oldest)
+    }
+    manifestDocs.set(manifest, docs)
+    manifestTextKept += manifest.length
   }
-  return undefined
+  return docs.get(`${kind}/${name}`)
 }
 
 export type Release = { name: string; revision?: string; status?: string; updated?: string }

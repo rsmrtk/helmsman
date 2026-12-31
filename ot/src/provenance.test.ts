@@ -100,3 +100,11 @@ test("the cluster's own roles are dropped, one a hand or a release wrote stays, 
   ])
   expect(kept.map((o) => o.metadata.name)).toEqual(["admin-by-hand", "from-release", "kube-root-ca.crt"])
 })
+
+test("manifestObject: the first document of a kind and name wins, a missing one is undefined, a repeated lookup gives the same object", () => {
+  const text = "kind: ConfigMap\nmetadata:\n  name: a\ndata:\n  v: first\n---\nkind: ConfigMap\nmetadata:\n  name: a\ndata:\n  v: second\n---\nkind: Service\nmetadata:\n  name: a\n"
+  expect(manifestObject(text, "ConfigMap", "a").data.v).toBe("first")
+  expect(manifestObject(text, "Service", "a").kind).toBe("Service")
+  expect(manifestObject(text, "Service", "b")).toBeUndefined()
+  expect(manifestObject(text, "ConfigMap", "a")).toBe(manifestObject(text, "ConfigMap", "a"))
+})
