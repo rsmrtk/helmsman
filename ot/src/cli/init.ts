@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, renameSync, existsSync } from "node:fs"
+import { readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, existsSync } from "node:fs"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { animatedStage } from "./anim"
@@ -350,6 +351,25 @@ type LocalTool = {
   list: () => Promise<string[]>
   context: (name: string) => string
   importCmd: (name: string) => string[]
+  merge?: (text: string, name: string, dstPath: string, dry: boolean) => MergeResult // for a tool whose importCmd only prints the kubeconfig
+}
+
+// k3d calls everything k3d-<name>; the kubeconfig gets the cluster's own name. Only when that name belongs to another
+// cluster does the merge fall back to k3d-<name>.
+export function mergeK3d(text: string, name: string, dstPath: string, dry: boolean): MergeResult {
+  const doc = Bun.YAML.parse(text) as any
+  const cluster = doc?.clusters?.[0]?.cluster
+  const user = doc?.users?.[0]?.user
+  if (!cluster || !user) throw new Error("k3d returned no kubeconfig")
+  const dir = mkdtempSync(path.join(tmpdir(), "helmsman-k3d-"))
+  try {
+    const file = path.join(dir, "kubeconfig")
+    const renamed = { clusters: [{ name, cluster }], users: [{ name, user }], contexts: [{ name, context: { cluster: name, user: name } }] }
+    writeFileSync(file, Bun.YAML.stringify(renamed, null, 2), { mode: 0o600 })
+    return mergeKubeconfig(file, dstPath, "k3d", dry)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 const lines = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean)
@@ -360,7 +380,8 @@ const LOCAL_TOOLS: LocalTool[] = [
     cli: "k3d",
     list: async () => (JSON.parse(await runCLI("k3d", ["cluster", "list", "-o", "json"])) as any[]).map((x) => x.name).filter(Boolean),
     context: (n) => `k3d-${n}`,
-    importCmd: (n) => ["kubeconfig", "merge", n, "--kubeconfig-merge-default", "--kubeconfig-switch-context=false"],
+    importCmd: (n) => ["kubeconfig", "get", n],
+    merge: mergeK3d,
   },
   {
     cli: "minikube",
@@ -412,6 +433,23 @@ async function initLocal(out: Out, o: InitOptions) {
         continue
       }
       const args = tool.importCmd(name)
+      if (tool.merge) {
+        try {
+          const res = tool.merge(await runCLI(tool.cli, args), name, dst, o.dryRun)
+          if (!res.added.length) {
+            out.ok(`${tool.cli} ${name}`, `already in your kubeconfig (${res.present.join(", ")})`)
+            out.present++
+          } else if (o.dryRun) out.wouldAdd(`${tool.cli} ${name}`, `add context ${res.added.join(", ")}`)
+          else {
+            out.added(`${tool.cli} ${name} → ${res.added.join(", ")}`)
+            out.imported++
+          }
+        } catch (error) {
+          out.fail(`${tool.cli} ${name}`, truncate((error as Error).message, 90))
+          out.problems++
+        }
+        continue
+      }
       if (o.dryRun) {
         out.would(`${tool.cli} ${name}`, `${tool.cli} ${args.join(" ")}`)
         continue

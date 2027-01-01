@@ -120,7 +120,8 @@ current context is not changed, and running it again changes nothing.
 `local` finds the Kubernetes that lives on your machine: **kubeconfig files in the git repository you are standing in**
 (`build/kubeconfig-eks`, `kubeconfig.yaml`, `.kube/config`, up to three levels deep; outside a repository only the
 current directory) and **kind, k3d and minikube clusters**. The first are tied to the project; the second are clusters of
-the whole machine. A context whose name is already taken by another cluster is added as `<repo>-<name>`.
+the whole machine. A context whose name is already taken by another cluster is added as `<repo>-<name>`. A k3d cluster is
+added under its own name, without the `k3d-` prefix, unless another cluster already has that name.
 
 <p align="center"><img src="docs/img/init.svg" alt="helmsman init demo" width="100%"></p>
 

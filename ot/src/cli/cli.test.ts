@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { isKubeconfigName, mergeKubeconfig, parseInitArgs, parseInitTargets } from "./init"
+import { isKubeconfigName, mergeK3d, mergeKubeconfig, parseInitArgs, parseInitTargets } from "./init"
 import { explain, identityOf } from "./util"
 
 const config = (name: string, server: string, extra = "") => `apiVersion: v1
@@ -67,6 +67,20 @@ describe("kubeconfig files", () => {
     writeFileSync(src, config("lab", "https://new"))
     expect(mergeKubeconfig(src, dst, "proj", false).added).toEqual(["proj-lab"])
     expect(mergeKubeconfig(src, dst, "proj", false).added).toEqual([])
+  })
+
+  test("a k3d cluster is added under its own name, and never over another cluster", () => {
+    const dst = path.join(mkdtempSync(path.join(tmpdir(), "hm-merge-")), "config")
+    writeFileSync(dst, config("mine", "https://mine"))
+    const k3d = config("k3d-lab", "https://127.0.0.1:6550")
+    expect(mergeK3d(k3d, "lab", dst, false).added).toEqual(["lab"])
+    const doc = Bun.YAML.parse(readFileSync(dst, "utf8")) as any
+    expect(doc.contexts[1]).toEqual({ name: "lab", context: { cluster: "lab", user: "lab" } })
+    expect(doc["current-context"]).toBe("mine")
+    expect(readFileSync(dst, "utf8")).not.toContain("k3d-")
+    expect(mergeK3d(k3d, "lab", dst, false)).toEqual({ added: [], present: ["lab"] })
+    expect(mergeK3d(config("k3d-mine", "https://127.0.0.1:6551"), "mine", dst, false).added).toEqual(["k3d-mine"])
+    expect(() => mergeK3d("", "lab", dst, false)).toThrow("no kubeconfig")
   })
 
   test("a file with no contexts is refused", () => {
